@@ -2595,22 +2595,66 @@ let daeRegistered = false;
 function registerDaeIntegration() {
   if (daeRegistered) return true;
   const api = globalThis.DAE ?? game.modules.get("dae")?.api;
-  const actorSpecs = api?.ValidSpec?.actorSpecs;
+  const ValidSpec = api?.ValidSpec;
+  const actorSpecs = ValidSpec?.actorSpecs;
   if (!actorSpecs) return false;
 
-  const specEntry = {
-    fieldSpec: FLAG_PATH,
-    forcedMode: "override",
-    phase: "final",
-    label: game.i18n.localize("MRINGS.SelectLabel"),
-    description: game.i18n.localize("MRINGS.DAEDescription"),
-    get options() {
-      return {
-        "": game.i18n.localize("MRINGS.WorldDefault"),
-        ...getRingChoices()
-      };
-    }
-  };
+  const label = game.i18n.localize("MRINGS.SelectLabel");
+  const description = game.i18n.localize("MRINGS.DAEDescription");
+  const fieldType = foundry?.data?.fields?.StringField
+    ? new foundry.data.fields.StringField()
+    : "string";
+
+  // DAE v14 introduced ValidSpec.modeName(), string change modes ("override"),
+  // and a 6th `phase` constructor parameter. DAE v13 uses numeric
+  // CONST.ACTIVE_EFFECT_MODES.OVERRIDE (5) and reads internal `_fieldSpec`,
+  // `_label`, `_description` fields directly in DAEActiveEffectConfig.
+  const isV14Dae = typeof ValidSpec.modeName === "function";
+  const forcedMode = isV14Dae
+    ? "override"
+    : (globalThis.CONST?.ACTIVE_EFFECT_MODES?.OVERRIDE ?? 5);
+
+  let specEntry;
+  if (typeof ValidSpec === "function") {
+    specEntry = isV14Dae
+      ? new ValidSpec(FLAG_PATH, fieldType, forcedMode, label, description, "final")
+      : new ValidSpec(FLAG_PATH, fieldType, forcedMode, label, description);
+  } else {
+    specEntry = {
+      _fieldSpec: FLAG_PATH,
+      fieldSpec: FLAG_PATH,
+      _fieldType: fieldType,
+      fieldType,
+      _forcedMode: forcedMode,
+      forcedMode,
+      _label: label,
+      label,
+      _description: description,
+      description,
+      phase: "final"
+    };
+  }
+
+  // Dynamic getter so packs registered by other modules after dae.ready appear
+  // immediately; no-op setter avoids strict-mode throws if anything assigns it.
+  const getOptions = () => ({
+    "": game.i18n.localize("MRINGS.WorldDefault"),
+    ...getRingChoices()
+  });
+  Object.defineProperty(specEntry, "options", {
+    configurable: true,
+    enumerable: true,
+    get: getOptions,
+    set() {}
+  });
+  if ("_options" in specEntry) {
+    Object.defineProperty(specEntry, "_options", {
+      configurable: true,
+      enumerable: true,
+      get: getOptions,
+      set() {}
+    });
+  }
 
   let touched = 0;
   for (const specMap of Object.values(actorSpecs)) {
@@ -2619,15 +2663,21 @@ function registerDaeIntegration() {
     if (Array.isArray(specMap.allSpecs) && !specMap.allSpecs.includes(specEntry)) {
       specMap.allSpecs.push(specEntry);
     }
+    if (specMap.derivedSpecsObj) {
+      specMap.derivedSpecsObj[FLAG_PATH] = specEntry;
+    }
+    if (Array.isArray(specMap.derivedSpecs) && !specMap.derivedSpecs.includes(specEntry)) {
+      specMap.derivedSpecs.push(specEntry);
+    }
     touched++;
   }
 
   try {
-    api.addAutoFields?.([{ name: FLAG_PATH }]);
+    api.addAutoFields?.([{ name: FLAG_PATH, type: fieldType }]);
     // localizationMap is a plain object in current DAE ({}), not a Map
     const locEntry = {
-      name: specEntry.label,
-      description: specEntry.description
+      name: label,
+      description
     };
     if (api.localizationMap instanceof Map) api.localizationMap.set(FLAG_PATH, locEntry);
     else if (api.localizationMap) api.localizationMap[FLAG_PATH] = locEntry;
