@@ -116,8 +116,11 @@ export function buildTopLayerClasses() {
   let topAtlas = null;
   let emptyTexture = null;
   const bindTarget = () => {
-    if (topAtlas && !topAtlas.destroyed) return topAtlas;
-    return (emptyTexture ??= PIXI.BaseTexture.from(_emptyTopCanvas()));
+    if (topAtlas && !topAtlas.destroyed && topAtlas.valid !== false) return topAtlas;
+    if (!emptyTexture || emptyTexture.destroyed || emptyTexture.valid === false) {
+      emptyTexture = PIXI.BaseTexture.from(_emptyTopCanvas());
+    }
+    return emptyTexture;
   };
 
   class TopRingSamplerShader extends NativeShader {

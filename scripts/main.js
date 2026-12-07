@@ -102,6 +102,12 @@ const deferredFrameTextures = new Map(); // frame key -> Texture (new atlas)
 const pendingSlots = new Map();          // cfgId -> slots (new atlas)
 let retiredAtlas = null;                 // previous { baseTexture, top }, destroyed after commit
 let pendingGenerationSwap = false;       // new sheet / shadow atlas wait for commitAtlas
+let pendingScaleReport = null;           // { assign, startById } flushed only on commit
+
+/** True only when this module is active and still owns CONFIG.Token.ring. */
+function isMegaConfigActive() {
+  return booted && CONFIG.Token?.ring?.spritesheet === MEGA_SHEET_KEY;
+}
 
 // Active context used by the wrapped getRingDataBySize / configureSize
 const moduleContext = { allowed: null, renderPack: null };
@@ -254,10 +260,15 @@ function effectRingOverride(actor) {
   }
 }
 
-/** Actor behind a token/prototype document (or the actor itself). */
+/** Actor behind a token/prototype document (or the actor itself), avoiding lazy ActorDelta materialization on unlinked tokens. */
 function actorOf(doc) {
   if (!doc) return null;
   if (doc.documentName === "Actor") return doc;
+  if (doc.documentName === "Token" && !doc.actorLink && doc.isLazyDelta) {
+    const deltaSrc = doc._source?.delta;
+    const hasDeltaFx = (deltaSrc?.effects?.length > 0) || (deltaSrc?.items?.length > 0);
+    if (!hasDeltaFx) return doc.baseActor ?? (doc.actorId ? game.actors?.get(doc.actorId) : null) ?? null;
+  }
   return doc.actor
     ?? (doc.parent?.documentName === "Actor" ? doc.parent : null)
     ?? (doc.actorId ? game.actors?.get(doc.actorId) : null)
@@ -390,11 +401,111 @@ function redrawToken(t) {
   try {
     const flags = t.renderFlags?.flags;
     if (flags && "refreshMesh" in flags && "refreshRingVisuals" in flags) {
-      t.renderFlags.set({ refreshMesh: true, refreshRingVisuals: true });
+      const patch = { refreshMesh: true, refreshRingVisuals: true };
+      if ("refreshShader" in flags) patch.refreshShader = true;
+      t.renderFlags.set(patch);
     } else {
       t.renderFlags?.set({ redraw: true });
     }
   } catch { /* noop */ }
+}
+
+/** True when two UV arrays have the same length and all finite matching values. */
+function uvsMatch(expected, actual) {
+  if (!expected || !actual || expected.length !== actual.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    if (!Number.isFinite(expected[i]) || !Number.isFinite(actual[i])) return false;
+    if (Math.abs(expected[i] - actual[i]) > 1e-4) return false;
+  }
+  return true;
+}
+
+/**
+ * Recompute a rendered token's ring UVs and visuals synchronously in the same
+ * tick as an atlas/UV swap, then schedule a standard renderFlags refresh.
+ * Prevents any intermediate WebGL frame from sampling the new atlas with stale
+ * UVs (which makes rings shift or vanish during level/atlas transitions).
+ */
+function syncTokenRingNow(t) {
+  if (!t || t.destroyed) return;
+  try {
+    if (t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
+      const shaderCls = CONFIG.Token?.ring?.shaderClass;
+      if (shaderCls && t.mesh.shader?.constructor !== shaderCls) {
+        if (typeof t._refreshShader === "function") t._refreshShader();
+        else t.mesh.setShaderClass?.(shaderCls);
+      }
+      const meshTex = t.mesh.texture;
+      const tex = meshTex ?? t.texture;
+      if (tex && tex.width > 0 && tex.height > 0) {
+        if (meshTex && meshTex.width > 0 && meshTex.height > 0
+          && typeof t._refreshMeshSizeAndScale === "function") {
+          t._refreshMeshSizeAndScale();
+        } else {
+          t.ring.configureSize({ fit: t.document?.texture?.fit ?? "contain" });
+        }
+        t.ring.configureVisuals();
+      }
+    }
+  } catch { /* noop */ }
+  redrawToken(t);
+}
+
+/** Re-sync any rendered ring token whose UVs, shader, pack, or overlay bit are stale. */
+function syncStaleTokenRings() {
+  if (!isMegaConfigActive()) return;
+  ensureAtlasActive();
+  const TokenRing = foundry.canvas?.placeables?.tokens?.TokenRing;
+  const tData = TokenRing?.texturesData;
+  if (!tData) return;
+  const shaderCls = CONFIG.Token?.ring?.shaderClass;
+  for (const t of ringWearers()) {
+    if (!t || t.destroyed || !t.hasDynamicRing || !t.ring) continue;
+    const ring = t.ring;
+    if (shaderCls && t.mesh && !t.mesh.destroyed && t.mesh.shader?.constructor !== shaderCls) {
+      syncTokenRingNow(t);
+      continue;
+    }
+    const name = ring.ringName;
+    if (!name || !tData[name] || !Number.isFinite(ring.scaleCorrection)) {
+      syncTokenRingNow(t);
+      continue;
+    }
+    if (ringShown(t)) {
+      const wantPack = effectivePackOf(t);
+      if (wantPack && materialized.has(wantPack)) {
+        const wantVariants = bakedVariantsOf(wantPack);
+        const wantKey = resolveVariantKey(wantPack, tokenRingSize(t));
+        if (wantKey && wantVariants.has(wantKey) && tData[wantKey] && name !== wantKey) {
+          syncTokenRingNow(t);
+          continue;
+        }
+        if (wantVariants.size && !wantVariants.has(name) && [...wantVariants].some(k => !!tData[k])) {
+          syncTokenRingNow(t);
+          continue;
+        }
+      }
+    }
+    const sc = ring.scaleCorrection;
+    if (!uvsMatch(TokenRing.getTextureUVs(name, sc), ring.ringUVs)) {
+      syncTokenRingNow(t);
+      continue;
+    }
+    if (ring.bkgName && tData[ring.bkgName]
+      && !uvsMatch(TokenRing.getTextureUVs(ring.bkgName, sc), ring.bkgUVs)) {
+      syncTokenRingNow(t);
+      continue;
+    }
+    if (ring.maskName && tData[ring.maskName]
+      && !uvsMatch(TokenRing.getTextureUVs(ring.maskName, sc), ring.maskUVs)) {
+      syncTokenRingNow(t);
+      continue;
+    }
+    const wantTopBit = Boolean(ring.topName && topLayerClasses && activeTopAtlasBaseTexture());
+    if (Boolean(ring.effects & TOP_LAYER_EFFECT) !== wantTopBit) {
+      syncTokenRingNow(t);
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -606,11 +717,14 @@ async function preloadRegistries() {
   return sheetSources.size > 0 && worldConfigId != null;
 }
 
-/** Packs the budget actually plans for: the world default plus everything in use. */
-function planningSet() {
-  const set = new Set(materialized.keys());
+/** Packs the budget actually plans for: the world default plus everything in use on the current scene (all levels). */
+function planningSet(exclude = null) {
+  const set = new Set();
+  for (const id of materialized.keys()) {
+    if (!exclude?.has(id)) set.add(id);
+  }
   for (const id of pendingSheets.keys()) set.add(id);
-  for (const t of ringWearers()) {
+  for (const t of sceneRingWearers()) {
     if (!ringShown(t)) continue;
     const id = effectivePackOf(t);
     if (id && !isFailed(id)) set.add(id);
@@ -651,9 +765,16 @@ function bakedVariantsOf(cfgId) {
   return set;
 }
 
+/** Resolve TokenDocument from either a Token placeable or a TokenDocument without touching TokenDocument#document (midi-qol 14.6.9+ deprecation). */
+function tokenDocOf(token) {
+  if (!token) return null;
+  if (token.documentName === "Token") return token;
+  return token.document ?? token;
+}
+
 /** Token size exactly as the core computes it for getRingDataBySize. */
 function tokenRingSize(token) {
-  const doc = token?.document ?? token;
+  const doc = tokenDocOf(token);
   const w = Number(doc?.width), h = Number(doc?.height);
   return Math.min(Number.isFinite(w) ? w : 1, Number.isFinite(h) ? h : 1);
 }
@@ -666,7 +787,7 @@ function tokenRingSize(token) {
  * mid-animation eviction from dropping or retaining the wrong size variant.
  */
 function tokenTargetRingSize(token) {
-  const doc = token?.document ?? token;
+  const doc = tokenDocOf(token);
   const src = doc?._source;
   const sw = Number(src?.width), sh = Number(src?.height);
   if (Number.isFinite(sw) && Number.isFinite(sh)) return Math.min(sw, sh);
@@ -692,42 +813,78 @@ function resolveVariantKey(cfgId, size) {
 
 /** Pack a placed token renders with: its explicit choice or the world default. */
 function effectivePackOf(token) {
-  return getEffectiveRingId(token?.document ?? token) || worldConfigId;
+  return getEffectiveRingId(tokenDocOf(token)) || worldConfigId;
 }
 
 function ringShown(token) {
-  const doc = token?.document ?? token;
-  return doc?.ring?.enabled !== false;
+  const doc = tokenDocOf(token);
+  return doc?.ring?.enabled === true;
+}
+
+/** True for a live Token preview object inside `canvas.tokens.preview`. */
+function isTokenPreviewObject(c) {
+  return !!c && !c.destroyed && c.document?.documentName === "Token";
 }
 
 /**
- * Everything that currently renders (or previews) a ring: placed tokens
- * plus open token-config preview clones. The clone being edited already
- * carries the freshly selected pack, so its variant must be baked for the
- * live preview — before the change is ever applied.
+ * Everything currently rendered on the canvas that displays (or previews) a
+ * ring: placed tokens on the viewed level(s) plus open config/drag previews.
  */
 function ringWearers() {
   const out = [];
-  for (const t of canvas.tokens?.placeables ?? []) out.push(t);
+  for (const t of canvas.tokens?.placeables ?? []) {
+    if (t && !t.destroyed) out.push(t);
+  }
   for (const c of canvas.tokens?._configPreview?.children ?? []) {
-    if (c?._previewType === "config") out.push(c);
+    if (c && !c.destroyed && c._previewType === "config") out.push(c);
+  }
+  for (const c of canvas.tokens?.preview?.children ?? []) {
+    if (isTokenPreviewObject(c)) out.push(c);
   }
   return out;
 }
 
-/** True while any placed token or open preview renders the given pack. */
+/**
+ * Every token/preview belonging to the current scene across ALL levels (plus
+ * open previews). Used for atlas planning, variant sizing, density caps, and
+ * eviction so switching between levels of the same scene never evicts and
+ * rebuilds the atlas on every floor transition.
+ */
+function sceneRingWearers() {
+  const out = [];
+  const seenIds = new Set();
+  for (const t of canvas.tokens?.placeables ?? []) {
+    if (!t || t.destroyed) continue;
+    out.push(t);
+    const id = tokenDocOf(t)?.id;
+    if (id) seenIds.add(id);
+  }
+  for (const doc of canvas.scene?.tokens ?? []) {
+    if (!doc?.id || seenIds.has(doc.id)) continue;
+    out.push(doc);
+  }
+  for (const c of canvas.tokens?._configPreview?.children ?? []) {
+    if (c && !c.destroyed && c._previewType === "config") out.push(c);
+  }
+  for (const c of canvas.tokens?.preview?.children ?? []) {
+    if (isTokenPreviewObject(c)) out.push(c);
+  }
+  return out;
+}
+
+/** True while any token on the current scene (any level) or open preview renders the given pack. */
 function packHasWearers(cfgId) {
-  for (const t of ringWearers()) {
+  for (const t of sceneRingWearers()) {
     if (ringShown(t) && effectivePackOf(t) === cfgId) return true;
   }
   return false;
 }
 
-/** Base keys of the size variants placed tokens actually use in a pack. */
+/** Base keys of the size variants tokens on the current scene actually use in a pack. */
 function neededVariants(cfgId) {
   const set = new Set();
   const allowed = sheetFrameIds.get(cfgId);
-  for (const t of ringWearers()) {
+  for (const t of sceneRingWearers()) {
     if (!ringShown(t)) continue; // core renders no ring
     if (effectivePackOf(t) !== cfgId) continue;
     const cur = tokenRingSize(t);
@@ -794,7 +951,7 @@ function packScaleCap(cfgId, rects = bakeRects(cfgId)) {
     const frameSide = vKey ? frameByVariant.get(vKey) : 0;
     if (frameSide > 0) maxCap = Math.max(maxCap, (pxPerCell * size) / frameSide);
   };
-  for (const t of ringWearers()) {
+  for (const t of sceneRingWearers()) {
     if (!ringShown(t) || effectivePackOf(t) !== cfgId) continue;
     considerSize(tokenRingSize(t));
     considerSize(tokenTargetRingSize(t));
@@ -872,8 +1029,8 @@ function simulateHeight(width, packIds, scaleOf, rectsById) {
  * fits the size limit. The atlas width is a choice too: a layout that fits
  * at the full width always beats degrading packs.
  */
-function planScales(maxSide) {
-  const ids = bakeOrder(planningSet());
+function planScales(maxSide, { exclude = null } = {}) {
+  const ids = bakeOrder(planningSet(exclude));
   // Only the size variants placed tokens actually use count against the budget
   const rectsById = new Map(ids.map(id => [id, bakeRects(id)]));
   const startById = new Map(ids.map(id => [id, packStartScale(id, rectsById.get(id))]));
@@ -920,13 +1077,18 @@ function planScales(maxSide) {
     if (fits(a) !== fits(b)) return fits(b) ? b : a;
     return b.minScale > a.minScale + 1e-9 ? b : a;
   });
-  for (const [id, to] of best.assign) {
-    const start = startById.get(id) ?? 1;
+  const needTop = !!topLayerClasses && ids.some(id => hasOverlayRects(rectsById.get(id) ?? []));
+  return { assign: best.assign, width: best.width, needed: best.needed, order: ids, needTop, rectsById, startById };
+}
+
+/** Commit planned scale-change log entries once an atlas generation activates. */
+function flushReportedScales(report) {
+  if (!report) return;
+  for (const [id, to] of report.assign) {
+    const start = report.startById.get(id) ?? 1;
     const prev = reportedScales.get(id) ?? start;
     reportScaleChange(id, start, prev, to);
   }
-  const needTop = !!topLayerClasses && ids.some(id => hasOverlayRects(rectsById.get(id) ?? []));
-  return { assign: best.assign, width: best.width, needed: best.needed, order: ids, needTop, rectsById, startById };
 }
 
 /** Log scale changes once per actual change; report restorations back to start. */
@@ -966,9 +1128,9 @@ function atlasTextureOptions() {
  * which has nothing to replace.
  * Must be followed synchronously by rebuildAtlas() (see rebuildWithNewPlan).
  */
-function createAtlas() {
+function createAtlas({ exclude = null } = {}) {
   const maxSide = atlasMaxSide();
-  const plan = planScales(maxSide);
+  const plan = planScales(maxSide, { exclude });
   const width = plan.width;
   const needed = Number.isFinite(plan.needed) ? Math.max(1, Math.ceil(plan.needed)) : maxSide;
   const headroom = Math.min(ATLAS_HEADROOM_MAX,
@@ -985,12 +1147,18 @@ function createAtlas() {
   }
 
   // Retire the previous generation: it stays fully renderable while the new
-  // atlas bakes, and commitAtlas() destroys it after tokens have redrawn
+  // atlas bakes, and commitAtlas() destroys it after tokens have redrawn.
+  // Before activation (`!booted`), any prior atlas is an uncommitted leftover
+  // from a failed activation attempt and must be replaced directly instead of
+  // entering `pendingGenerationSwap`.
   if (retiredAtlas) {
-    try { retiredAtlas.baseTexture?.destroy(); } catch { /* noop */ }
-    try { retiredAtlas.top?.destroy(); } catch { /* noop */ }
+    destroyRetiredTextures(retiredAtlas, { immediate: true });
+    retiredAtlas = null;
   }
-  const firstGeneration = !atlasBaseTexture;
+  const firstGeneration = !booted || !atlasBaseTexture;
+  const priorUnbooted = firstGeneration && (atlasBaseTexture || topAtlasBaseTexture)
+    ? { sheet: atlasSheet, baseTexture: atlasBaseTexture, top: topAtlasBaseTexture }
+    : null;
   retiredAtlas = firstGeneration ? null : {
     canvas: atlasCanvas,
     ctx: atlasCtx,
@@ -1032,16 +1200,219 @@ function createAtlas() {
   currentPlanNeedTop = !!plan.needTop;
   pack.x = 0; pack.y = 0; pack.rowH = 0;
 
-  if (firstGeneration) installGeneration();
-  else pendingGenerationSwap = true;
+  const scaleReport = { assign: new Map(plan.assign), startById: new Map(plan.startById) };
+  if (firstGeneration) {
+    pendingScaleReport = null;
+    installGeneration();
+    flushReportedScales(scaleReport);
+    if (priorUnbooted) destroyRetiredTextures(priorUnbooted, { immediate: true });
+  } else {
+    pendingScaleReport = scaleReport;
+    pendingGenerationSwap = true;
+  }
+}
+
+let megaPromiseEntry = null;
+let megaPromiseSheet = null;
+
+/** Currently renderer-facing atlas objects (stay on retiredAtlas while a rebuild is baking). */
+function activeAtlasSheet() {
+  return pendingGenerationSwap ? (retiredAtlas?.sheet ?? atlasSheet) : atlasSheet;
+}
+function activeAtlasBaseTexture() {
+  return pendingGenerationSwap ? (retiredAtlas?.baseTexture ?? atlasBaseTexture) : atlasBaseTexture;
+}
+function activeTopAtlasBaseTexture() {
+  const top = pendingGenerationSwap ? (retiredAtlas?.top ?? null) : topAtlasBaseTexture;
+  return (top && !top.destroyed && top.valid !== false) ? top : null;
+}
+
+/**
+ * Safely destroy a retired generation's base textures once nothing references
+ * them. Delays while `canvas.loading` is true so an in-flight scene/level
+ * texture load cannot observe a destroyed spritesheet before createAssetsUVs().
+ * Also repairs `PIXI.Assets.cache` and retries if an in-flight `Assets.load()`
+ * overwrote any `megaSheetKeys()` entry back to the retired generation.
+ */
+function destroyRetiredTextures(old, { immediate = false, retries = 15, delay = 2000 } = {}) {
+  if (!old) return;
+  const run = () => {
+    if (!immediate && canvas?.loading && retries > 0) {
+      destroyRetiredTextures(old, { immediate: false, retries: retries - 1, delay });
+      return;
+    }
+    const liveRingBT = foundry.canvas?.placeables?.tokens?.TokenRing?.baseTexture;
+    const activeBT = activeAtlasBaseTexture();
+    const activeTop = activeTopAtlasBaseTexture();
+    let referencedByCache = !!(old.sheet && megaPromiseSheet === old.sheet);
+    if (!referencedByCache) {
+      for (const key of megaSheetKeys()) {
+        if (!PIXI.Assets.cache.has(key)) continue;
+        const entry = PIXI.Assets.cache.get(key);
+        if (!entry) continue;
+        if ((old.sheet && entry === old.sheet)
+          || (old.baseTexture && (entry === old.baseTexture || entry.baseTexture === old.baseTexture))) {
+          referencedByCache = true;
+          break;
+        }
+      }
+    }
+    const baseStillActive = !!old.baseTexture
+      && (old.baseTexture === atlasBaseTexture || old.baseTexture === activeBT);
+    const referencedByRing = !!old.baseTexture && old.baseTexture === liveRingBT;
+    if (baseStillActive || referencedByRing || referencedByCache) {
+      // Keep both baseTexture and top alive while the retired generation is
+      // still referenced; if an in-flight Assets.load() raced commitAtlas()
+      // and put the old sheet back into cache (or TokenRing still points at
+      // it), repair cache/UVs and schedule a retry.
+      if (!baseStillActive && retries > 0) {
+        if (referencedByRing && !canvas?.loading) {
+          ensureAtlasActive({ rebuildUVs: true });
+          const nextRingBT = foundry.canvas?.placeables?.tokens?.TokenRing?.baseTexture;
+          if (nextRingBT && nextRingBT !== old.baseTexture) refreshAllRingTokens();
+        } else {
+          ensureAtlasActive({ rebuildUVs: false });
+        }
+        destroyRetiredTextures(old, { immediate: false, retries: retries - 1, delay });
+      }
+      return;
+    }
+    try {
+      if (old.baseTexture && !old.baseTexture.destroyed) {
+        old.baseTexture.destroy();
+      }
+    } catch { /* noop */ }
+    try {
+      if (old.top
+        && !old.top.destroyed
+        && old.top !== topAtlasBaseTexture
+        && old.top !== activeTop) {
+        old.top.destroy();
+      }
+    } catch { /* noop */ }
+  };
+  if (immediate) run();
+  else setTimeout(run, delay);
+}
+
+/** All cache/loader keys PIXI.Assets may look up for MEGA_SHEET_KEY. */
+function megaSheetKeys() {
+  const keys = new Set([MEGA_SHEET_KEY]);
+  const add = v => { if (typeof v === "string" && v) keys.add(v); };
+  let resolved = null;
+  try {
+    resolved = PIXI.Assets.resolver?.resolveUrl?.(MEGA_SHEET_KEY) ?? null;
+    add(resolved);
+  } catch { /* noop */ }
+  // PIXI.Assets.loader#load indexes promiseCache by PIXI.utils.path.toAbsolute(src)
+  // (joining against document.baseURI, e.g. ".../game/multiple-rings-combined.json",
+  // which differs from `new URL(..., location.href)` on extensionless `/game` routes).
+  try {
+    const toAbs = PIXI.utils?.path?.toAbsolute;
+    if (typeof toAbs === "function") {
+      add(toAbs.call(PIXI.utils.path, MEGA_SHEET_KEY));
+      if (resolved && resolved !== MEGA_SHEET_KEY) add(toAbs.call(PIXI.utils.path, resolved));
+    }
+  } catch { /* noop */ }
+  try {
+    if (typeof location !== "undefined" && location?.href) {
+      add(new URL(MEGA_SHEET_KEY, location.href).href);
+    }
+  } catch { /* noop */ }
+  return [...keys];
+}
+
+/** Install a spritesheet under all MEGA_SHEET_KEY aliases in PIXI cache + promiseCache. */
+function installSheetCache(sheet) {
+  const keys = megaSheetKeys();
+  const promiseEntry = { promise: Promise.resolve(sheet), parser: null };
+  megaPromiseEntry = promiseEntry;
+  megaPromiseSheet = sheet;
+  // Remove all keys before setting: PIXI Cache.remove() clears every alias
+  // linked to a key in _cacheMap, so interleaved remove/set could wipe a
+  // sibling key written in an earlier iteration.
+  for (const key of keys) {
+    if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
+  }
+  for (const key of keys) {
+    PIXI.Assets.cache.set(key, sheet);
+    if (PIXI.Assets.loader?.promiseCache) PIXI.Assets.loader.promiseCache[key] = promiseEntry;
+    try { foundry.canvas.TextureLoader?.pinSource?.(key); } catch { /* noop */ }
+  }
+}
+
+/** Ensure every frame declared on `sheet` has a matching PIXI.Texture in PIXI.Assets.cache. */
+function ensureSheetFramesCached(sheet, bt) {
+  const frames = sheet?.data?.frames;
+  if (!frames || !bt || bt.destroyed || bt.valid === false) return false;
+  let repaired = false;
+  for (const [key, entry] of Object.entries(frames)) {
+    const existing = PIXI.Assets.cache.has(key) ? PIXI.Assets.cache.get(key) : null;
+    if (existing && !existing.destroyed && existing.baseTexture === bt) continue;
+    const fr = entry?.frame;
+    if (!validRect(fr)) continue;
+    const frameTex = new PIXI.Texture(bt, new PIXI.Rectangle(fr.x, fr.y, fr.w, fr.h));
+    if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
+    PIXI.Texture.removeFromCache(key);
+    PIXI.BaseTexture.removeFromCache(key);
+    PIXI.Assets.cache.set(key, frameTex);
+    repaired = true;
+  }
+  return repaired;
 }
 
 /** Point the renderer-facing caches at the current generation. */
 function installGeneration() {
-  if (PIXI.Assets.cache.has(MEGA_SHEET_KEY)) PIXI.Assets.cache.remove(MEGA_SHEET_KEY);
-  PIXI.Assets.cache.set(MEGA_SHEET_KEY, atlasSheet);
+  // Register under the relative key (used by TextureLoader#getCache), the
+  // resolver URL, and PIXI.utils.path.toAbsolute(...) (used by PIXI.Assets.load
+  // / loader.promiseCache during scene & level texture loading) so level
+  // transitions hit cache instead of issuing failing 404 fetches.
+  installSheetCache(atlasSheet);
   topLayerClasses?.setTopAtlas(topAtlasBaseTexture);
   pendingGenerationSwap = false;
+}
+
+/**
+ * Ensure PIXI's asset cache, loader promiseCache, per-frame textures, and
+ * TokenRing UV tables point at the currently active (committed) atlas
+ * generation. Works even while a background rebuild is baking
+ * (`pendingGenerationSwap === true`) by verifying the still-live `retiredAtlas`.
+ */
+function ensureAtlasActive({ rebuildUVs = true } = {}) {
+  if (!booted) return;
+  const sheet = activeAtlasSheet();
+  const bt = activeAtlasBaseTexture();
+  if (!sheet || !bt || bt.destroyed || bt.valid === false) return;
+  const keys = megaSheetKeys();
+  const promiseCache = PIXI.Assets.loader?.promiseCache;
+  let cacheMissing = megaPromiseSheet !== sheet;
+  if (!cacheMissing) {
+    for (const key of keys) {
+      if (!PIXI.Assets.cache.has(key) || PIXI.Assets.cache.get(key) !== sheet) {
+        cacheMissing = true;
+        break;
+      }
+      if (promiseCache && promiseCache[key] !== megaPromiseEntry) {
+        cacheMissing = true;
+        break;
+      }
+    }
+  }
+  if (cacheMissing) installSheetCache(sheet);
+  const framesRepaired = ensureSheetFramesCached(sheet, bt);
+  if (!rebuildUVs) return;
+  if (CONFIG.Token?.ring?.spritesheet !== MEGA_SHEET_KEY) return;
+  const TokenRing = foundry.canvas?.placeables?.tokens?.TokenRing;
+  if (!TokenRing) return;
+  const frameKeys = Object.keys(sheet.data?.frames ?? {});
+  const tData = TokenRing.texturesData;
+  const uvsMissing = TokenRing.baseTexture !== bt
+    || !tData
+    || framesRepaired
+    || frameKeys.some(k => !tData[k]);
+  if (uvsMissing) {
+    refreshUVs();
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1059,32 +1430,39 @@ async function waitForIdleAtlas() {
  * rebuild, then plans and starts the new one in the same tick, so no other
  * bake can slip in between createAtlas() and rebuildAtlas().
  */
-async function rebuildWithNewPlan(reason) {
-  if (!atlasCtx) return;
+async function rebuildWithNewPlan(reason, { evict = null } = {}) {
+  if (!atlasCtx) return false;
   while (rebuildInProgress) await rebuildPromise;
+  const exclude = evict
+    ? new Set([...evict].filter(id => id !== worldConfigId
+      && !pendingSheets.has(id)
+      && !variantJobs.has(id)
+      && !packHasWearers(id)))
+    : null;
   try {
-    createAtlas();
+    createAtlas({ exclude });
   } catch (e) {
     console.error(`${MODULE_ID} | cannot create a new atlas (${reason}) — keeping the current one`, e);
-    return;
+    return false;
   }
-  await rebuildAtlas(reason);
+  return rebuildAtlas(reason, { evict: exclude });
 }
 
 /** Re-plan, rebuild, retry failed packs and bake whatever tokens still miss. */
-async function replanAndRefresh(reason) {
-  if (!atlasCtx) return;
+async function replanAndRefresh(reason, { evict = null } = {}) {
+  if (!atlasCtx) return false;
   // Clear previous failures BEFORE planning so the new atlas reserves room
   // for worn packs that had failed under the old budget.
   const hadFailed = [...failedSheets.keys()].filter(id => sheetSources.has(id));
   for (const id of hadFailed) failedSheets.delete(id);
   if (hadFailed.length) capacityWarned = false;
-  await rebuildWithNewPlan(reason);
+  const rebuilt = await rebuildWithNewPlan(reason, { evict });
   if (failedSheets.size) await retryFailed({ quiet: true, allowReplan: false });
   // commitAtlas() already redrew every token; this only bakes what is still
   // missing (including packs that were cleared from failedSheets above) and
   // redraws the tokens that actually got new frames
   for (const t of ringWearers()) scheduleTokenRefresh(t);
+  return rebuilt;
 }
 
 /** Re-plan pack scales and rebuild the atlas without a reload. */
@@ -1293,14 +1671,64 @@ function bakeSheetPixels(cfgId, tex, rects, { append = false, defer = false } = 
  * against the previous generation and keeps showing its old (or fallback)
  * ring instead of rendering nothing.
  */
-function commitAtlas() {
-  if (pendingGenerationSwap) installGeneration();
+function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null, fail = null } = {}) {
+  const wasPendingSwap = pendingGenerationSwap;
+  const old = retiredAtlas;
+  const deferredKeys = [...deferredFrameTextures.keys()];
+
+  if (wasPendingSwap) {
+    // Switch spritesheet cache first so refreshUVs() reads the new generation,
+    // but defer topLayerClasses.setTopAtlas() until UV rebuild succeeds.
+    installSheetCache(atlasSheet);
+    pendingGenerationSwap = false;
+  }
   for (const [key, tex] of deferredFrameTextures) {
     if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
     PIXI.Texture.removeFromCache(key);
     PIXI.BaseTexture.removeFromCache(key);
     PIXI.Assets.cache.set(key, tex);
   }
+  atlasBaseTexture.update();
+  topAtlasBaseTexture?.update();
+
+  // Only when the UV tables actually rebuilt do meshes stop referencing the
+  // previous atlas; otherwise roll back cleanly so UVs, PIXI caches, metadata,
+  // and the top overlay atlas stay on the previous generation together.
+  const uvRebuilt = booted ? refreshUVs() : true;
+  if (booted && !uvRebuilt) {
+    if (old) {
+      const oldFrames = old.sheet?.data?.frames ?? {};
+      for (const key of deferredKeys) {
+        if (oldFrames[key]) continue;
+        if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
+        PIXI.Texture.removeFromCache(key);
+        PIXI.BaseTexture.removeFromCache(key);
+      }
+      installSheetCache(old.sheet);
+      ensureSheetFramesCached(old.sheet, old.baseTexture);
+      pendingGenerationSwap = true;
+      const unused = rollbackUncommittedAtlas({ destroy: false });
+      topLayerClasses?.setTopAtlas(topAtlasBaseTexture);
+      const TokenRing = foundry.canvas?.placeables?.tokens?.TokenRing;
+      const oldFrameKeys = Object.keys(atlasSheet?.data?.frames ?? {});
+      const tData = TokenRing?.texturesData;
+      if (TokenRing && (TokenRing.baseTexture !== atlasBaseTexture
+        || !tData
+        || oldFrameKeys.some(k => !tData[k]))) {
+        refreshUVs();
+      }
+      if (unused) destroyRetiredTextures(unused, { immediate: true });
+    } else {
+      deferredFrameTextures.clear();
+      pendingSlots.clear();
+      pendingScaleReport = null;
+    }
+    return false;
+  }
+
+  topLayerClasses?.setTopAtlas(topAtlasBaseTexture);
+  flushReportedScales(pendingScaleReport);
+  pendingScaleReport = null;
   deferredFrameTextures.clear();
   // Frames that didn't make it into the new generation (evicted packs,
   // size variants no token resolves to) — drop their stale cache entries
@@ -1315,25 +1743,45 @@ function commitAtlas() {
   sheetSlots.clear();
   for (const [cfgId, slots] of pendingSlots) sheetSlots.set(cfgId, slots);
   pendingSlots.clear();
-  atlasBaseTexture.update();
-  topAtlasBaseTexture?.update();
-  // Only when the UV tables actually rebuilt do meshes stop referencing the
-  // previous atlas; otherwise it must stay alive (core still samples it).
-  // Before activation core never saw the atlas, so it is free either way.
-  const uvRebuilt = booted ? refreshUVs() : false;
+
+  if (newlyBaked) {
+    for (const [cfgId, tex] of newlyBaked) {
+      materialized.set(cfgId, tex);
+      stagedTextures.delete(cfgId);
+      lastUsed.set(cfgId, Date.now());
+      warnedNoWearers.delete(cfgId);
+      if (!appliedScaleCaps.has(cfgId)) appliedScaleCaps.set(cfgId, packScaleCap(cfgId));
+    }
+  }
+  if (unstage) {
+    for (const cfgId of unstage) stagedTextures.delete(cfgId);
+  }
+  if (fail) {
+    for (const cfgId of fail) markFailed(cfgId);
+  }
+  if (finalizeUnload?.size) {
+    for (const cfgId of finalizeUnload) {
+      materialized.delete(cfgId);
+      stagedTextures.delete(cfgId);
+      appliedScaleCaps.delete(cfgId);
+      reportedScales.delete(cfgId);
+      lastUsed.delete(cfgId);
+      sheetSlots.delete(cfgId);
+      pendingSlots.delete(cfgId);
+    }
+    for (const cfgId of finalizeUnload) releaseSourceTexture(cfgId);
+  }
+
   // New atlas generation: every existing ring mesh must redraw or it keeps
   // sampling the new texture with UVs from the old one
   refreshAllRingTokens();
-  const old = retiredAtlas;
   retiredAtlas = null;
   // Tokens pick up the new generation on the next frame or two; only then is
   // the previous atlas truly unreferenced and safe to free from the GPU
-  if (old && (uvRebuilt || !booted)) {
-    setTimeout(() => {
-      try { old.baseTexture?.destroy(); } catch { /* noop */ }
-      try { old.top?.destroy(); } catch { /* noop */ }
-    }, 2000);
+  if (old) {
+    destroyRetiredTextures(old);
   }
+  return true;
 }
 
 /**
@@ -1577,7 +2025,8 @@ function refreshUVs() {
     // Core's createAssetsUVs throws on a frameless sheet — after having
     // already cleared its static UV table and ring data, which would break
     // every subsequent ring draw. Never feed it an empty atlas.
-    if (!Object.keys(atlasSheet?.data.frames ?? {}).length) return false;
+    const sheet = activeAtlasSheet();
+    if (!Object.keys(sheet?.data.frames ?? {}).length) return false;
     foundry.canvas.placeables.tokens.TokenRing.createAssetsUVs();
     return true;
   } catch (e) {
@@ -1593,11 +2042,7 @@ function refreshUVs() {
  * render broken rings until redrawn.
  */
 function refreshAllRingTokens() {
-  for (const t of canvas.tokens?.placeables ?? []) redrawToken(t);
-  // TokenConfig live-preview clones draw on top of the real token but are
-  // not in the layer's placeables — left stale, they would keep sampling the
-  // retired atlas (destroyed shortly after commit) and render as nothing
-  for (const clone of canvas.tokens?._configPreview?.children ?? []) redrawToken(clone);
+  for (const t of ringWearers()) syncTokenRingNow(t);
 }
 
 /**
@@ -1609,14 +2054,14 @@ function refreshAllRingTokens() {
  */
 function refreshPackWearers(cfgId) {
   for (const t of ringWearers()) {
-    if (effectivePackOf(t) === cfgId) redrawToken(t);
+    if (effectivePackOf(t) === cfgId) syncTokenRingNow(t);
   }
 }
 
 /** Redraw every config preview clone (their pack choice changed in the form). */
 function refreshConfigPreviews() {
   for (const clone of canvas.tokens?._configPreview?.children ?? []) {
-    if (clone?._previewType === "config") redrawToken(clone);
+    if (clone?._previewType === "config") syncTokenRingNow(clone);
   }
 }
 
@@ -1624,47 +2069,31 @@ function refreshConfigPreviews() {
 /* Eviction of unplaced packs                                         */
 /* ------------------------------------------------------------------ */
 
-/** Number of placed tokens wearing a given pack (visible rings only). */
+/** Number of tokens on the current scene (all levels) wearing a given pack (visible rings only). */
 function tokensWearingCount(cfgId) {
   let n = 0;
-  for (const t of canvas.tokens?.placeables ?? []) {
-    if (ringShown(t) && effectivePackOf(t) === cfgId) n++;
+  const seen = new Set();
+  for (const t of sceneRingWearers()) {
+    if (!ringShown(t) || effectivePackOf(t) !== cfgId) continue;
+    const doc = tokenDocOf(t);
+    const key = doc?.id || doc?.uuid || doc || t;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    n++;
   }
   return n;
 }
 
-function unloadSheet(cfgId) {
-  for (const key of sheetFrameIds.get(cfgId) ?? []) {
-    if (atlasSheet) delete atlasSheet.data.frames[key];
-    deferredFrameTextures.delete(key);
-    // Mid-rebuild the old cache entries still back live draws — commitAtlas
-    // sweeps them at the swap instead of yanking textures mid-render
-    if (!rebuildInProgress) {
-      if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
-      PIXI.Texture.removeFromCache(key);
-      PIXI.BaseTexture.removeFromCache(key);
-    }
-  }
-  sheetSlots.delete(cfgId);
-  pendingSlots.delete(cfgId);
-  materialized.delete(cfgId);
-  stagedTextures.delete(cfgId);
-  appliedScaleCaps.delete(cfgId);
-  reportedScales.delete(cfgId);
-  lastUsed.delete(cfgId);
-  releaseSourceTexture(cfgId);
-}
-
 /** Restore the previous atlas generation if a rebuild aborts before commit. */
-function rollbackUncommittedAtlas() {
+function rollbackUncommittedAtlas({ destroy = true } = {}) {
   pendingSlots.clear();
   deferredFrameTextures.clear();
+  pendingScaleReport = null;
   if (!pendingGenerationSwap || !retiredAtlas) {
     pendingGenerationSwap = false;
-    return;
+    return null;
   }
-  const unusedBase = atlasBaseTexture;
-  const unusedTop = topAtlasBaseTexture;
+  const unused = { sheet: atlasSheet, baseTexture: atlasBaseTexture, top: topAtlasBaseTexture };
   atlasCanvas = retiredAtlas.canvas;
   atlasCtx = retiredAtlas.ctx;
   atlasBaseTexture = retiredAtlas.baseTexture;
@@ -1684,35 +2113,44 @@ function rollbackUncommittedAtlas() {
   currentPlanNeedTop = retiredAtlas.currentPlanNeedTop;
   retiredAtlas = null;
   pendingGenerationSwap = false;
-  try { unusedBase?.destroy(); } catch { /* noop */ }
-  try { unusedTop?.destroy(); } catch { /* noop */ }
+  if (destroy) destroyRetiredTextures(unused, { immediate: true });
+  return unused;
 }
 
 /** Re-blit all surviving packs onto the freshly created atlas generation. */
-async function rebuildAtlas(reason) {
-  if (!atlasCtx || rebuildInProgress) return;
+async function rebuildAtlas(reason, { evict = null } = {}) {
+  if (!atlasCtx || rebuildInProgress) return false;
   rebuildInProgress = true;
+  let committed = false;
   const job = (async () => {
     try {
       atlasSheet.data.frames = {};
       pendingSlots.clear();
       deferredFrameTextures.clear();
       const newlyBaked = new Map();
+      const toUnload = new Set();
+      const toUnstage = new Set();
+      const toFail = new Set();
+      if (evict) {
+        for (const id of evict) {
+          if (materialized.has(id)) toUnload.add(id);
+        }
+      }
 
       // Same order the plan was simulated with (world first, then MRU, then
       // staged pending packs whose textures already finished loading)
-      const isReadyPack = id => materialized.has(id) || stagedTextures.has(id);
+      const isReadyPack = id => !toUnload.has(id) && (materialized.has(id) || stagedTextures.has(id));
       const order = plannedOrder.filter(isReadyPack);
       for (const id of [...materialized.keys(), ...stagedTextures.keys()]) {
-        if (!order.includes(id)) order.push(id);
+        if (isReadyPack(id) && !order.includes(id)) order.push(id);
       }
 
       for (const cfgId of order) {
         const wasMaterialized = materialized.has(cfgId);
         if (!wasMaterialized && !stagedTextures.has(cfgId)) continue;
         if (!sheetSources.has(cfgId)) {
-          if (wasMaterialized) unloadSheet(cfgId);
-          else stagedTextures.delete(cfgId);
+          if (wasMaterialized) toUnload.add(cfgId);
+          else toUnstage.add(cfgId);
           continue;
         }
         let tex;
@@ -1721,9 +2159,9 @@ async function rebuildAtlas(reason) {
         } catch (e) {
           console.warn(`${MODULE_ID} | rebuild: cannot reload "${cfgId}", dropping`, e);
           if (cfgId !== worldConfigId) {
-            markFailed(cfgId);
-            if (wasMaterialized) unloadSheet(cfgId);
-            else stagedTextures.delete(cfgId);
+            toFail.add(cfgId);
+            if (wasMaterialized) toUnload.add(cfgId);
+            else toUnstage.add(cfgId);
           }
           continue;
         }
@@ -1731,11 +2169,11 @@ async function rebuildAtlas(reason) {
         if (!materialized.has(cfgId) && !stagedTextures.has(cfgId)) continue;
         const liveRects = bakeRects(cfgId);
         // A non-world pack whose last wearer disappeared while the rebuild was
-        // loading textures has nothing left to bake — evict it instead of
-        // keeping a zero-slot entry in `materialized`.
+        // loading textures has nothing left to bake — defer eviction to commit
+        // instead of mutating live state mid-rebuild.
         if (!liveRects.length && cfgId !== worldConfigId) {
-          if (materialized.has(cfgId)) unloadSheet(cfgId);
-          else stagedTextures.delete(cfgId);
+          if (materialized.has(cfgId)) toUnload.add(cfgId);
+          else toUnstage.add(cfgId);
           continue;
         }
         // Bake at most the variants createAtlas() planned for (filtering out
@@ -1752,30 +2190,31 @@ async function rebuildAtlas(reason) {
         if (!rects.length) continue;
         if (!bakeSheetPixels(cfgId, tex, rects, { defer: true })) {
           if (cfgId !== worldConfigId) {
-            markFailed(cfgId);
-            if (materialized.has(cfgId)) unloadSheet(cfgId);
-            else stagedTextures.delete(cfgId);
+            toFail.add(cfgId);
+            if (materialized.has(cfgId)) toUnload.add(cfgId);
+            else toUnstage.add(cfgId);
           }
           continue;
         }
         if (!materialized.has(cfgId)) newlyBaked.set(cfgId, tex);
       }
 
-      if (!Object.keys(atlasSheet.data.frames).length) {
-        console.warn(`${MODULE_ID} | rebuild produced no frames (${reason}) — keeping previous atlas cache`);
+      if (!Object.keys(atlasSheet.data.frames).length
+        || (worldConfigId && materialized.has(worldConfigId) && !pendingSlots.has(worldConfigId))) {
+        console.warn(`${MODULE_ID} | rebuild produced incomplete atlas (${reason}) — keeping previous atlas cache`);
         rollbackUncommittedAtlas();
         return;
       }
 
-      for (const [cfgId, tex] of newlyBaked) {
-        materialized.set(cfgId, tex);
-        stagedTextures.delete(cfgId);
-        lastUsed.set(cfgId, Date.now());
-        warnedNoWearers.delete(cfgId);
-        if (!appliedScaleCaps.has(cfgId)) appliedScaleCaps.set(cfgId, packScaleCap(cfgId));
+      committed = commitAtlas({
+        finalizeUnload: toUnload,
+        newlyBaked,
+        unstage: toUnstage,
+        fail: toFail
+      });
+      if (committed) {
+        console.log(`${MODULE_ID} | atlas rebuilt (${reason}); ${materialized.size} pack(s) baked`);
       }
-      commitAtlas();
-      console.log(`${MODULE_ID} | atlas rebuilt (${reason}); ${materialized.size} pack(s) baked`);
     } catch (e) {
       console.error(`${MODULE_ID} | atlas rebuild failed (${reason})`, e);
       rollbackUncommittedAtlas();
@@ -1787,6 +2226,7 @@ async function rebuildAtlas(reason) {
   } finally {
     rebuildInProgress = false;
   }
+  return committed;
 }
 
 /**
@@ -1797,8 +2237,15 @@ async function rebuildAtlas(reason) {
  */
 async function evictUnplaced(reason = "manual") {
   if (!booted) return;
+  // Never evict mid-scene/level transition: while canvas.loading is true the
+  // token layer is torn down (or Region BEHAVIOR_VIEWED handlers are still
+  // running after canvasReady). Reschedule while loading on an active scene
+  // instead of dropping eviction permanently.
+  if (!canvas.ready || !canvas.scene) return;
+  if (canvas.loading) return scheduleEviction(reason);
   await waitForIdleAtlas();
-  if (rebuildInProgress) return scheduleEviction(reason);
+  if (!canvas.ready || !canvas.scene) return;
+  if (canvas.loading || rebuildInProgress) return scheduleEviction(reason);
   const victims = [...materialized.keys()].filter(id =>
     id !== worldConfigId
     && !pendingSheets.has(id)  // don't yank packs that are mid-bake
@@ -1814,15 +2261,16 @@ async function evictUnplaced(reason = "manual") {
     && ((appliedScaleCaps.has(id) && appliedScaleCaps.get(id) > packScaleCap(id) + 1e-6)
       || hasUnusedVariants(id)));
   if (!victims.length && !overshot.length) return;
-  for (const v of victims) unloadSheet(v);
   // Re-plan instead of plain rebuild: freed budget steps remaining packs
-  // back up toward their start quality and shrinks the atlas
+  // back up toward their start quality and shrinks the atlas. Victims stay
+  // live in the current atlas until commitAtlas() succeeds so a failed
+  // createAtlas() or rolled-back rebuild cannot corrupt live caches.
   const reasonParts = [];
   if (victims.length) reasonParts.push(`evicted ${victims.join(", ")}`);
   if (overshot.length) reasonParts.push(`demand shrank for ${overshot.join(", ")}`);
-  await replanAndRefresh(`${reasonParts.join("; ")} (${reason})`);
+  const rebuilt = await replanAndRefresh(`${reasonParts.join("; ")} (${reason})`, { evict: victims });
   // A pack finishing its bake while we ran would have been missed — re-check
-  if ([...materialized.keys()].some(id => id !== worldConfigId && !packHasWearers(id))) {
+  if (rebuilt && [...materialized.keys()].some(id => id !== worldConfigId && !packHasWearers(id))) {
     scheduleEviction("post-eviction recheck");
   }
 }
@@ -2032,7 +2480,7 @@ function useWorldFallback() {
 }
 
 function applyRingContextInner(token) {
-  const doc = token?.document;
+  const doc = tokenDocOf(token);
   const rid = getEffectiveRingId(doc);
   const now = Date.now();
 
@@ -2172,7 +2620,8 @@ function withPackScale(options) {
  *   mask pass whenever the resolved ring variant carries an overlay. */
 
 function syncTopLayerBit(ring) {
-  if (ring.topName && topLayerClasses && topAtlasBaseTexture) ring.effects |= TOP_LAYER_EFFECT;
+  if (!isMegaConfigActive()) return;
+  if (ring.topName && topLayerClasses && activeTopAtlasBaseTexture()) ring.effects |= TOP_LAYER_EFFECT;
   else ring.effects &= ~TOP_LAYER_EFFECT;
 }
 
@@ -2216,6 +2665,7 @@ function fixLowScalePadding(ring, opts) {
 }
 
 function runConfigureSize(ring, options, callOriginal) {
+  if (!isMegaConfigActive()) return callOriginal(options);
   const prevAllowed = moduleContext.allowed;
   const prevPack = moduleContext.renderPack;
   try {
@@ -2245,6 +2695,7 @@ function runConfigureSize(ring, options, callOriginal) {
 }
 
 function ringDataBySize(size, original) {
+  if (!isMegaConfigActive()) return original(size);
   const picked = pickRingData(currentAllowed(), Number.isFinite(size) ? size : 1);
   if (picked) return { ...picked.ring, colorBand: foundry.utils.deepClone(picked.ring.colorBand) };
   return original(size);
@@ -2280,6 +2731,12 @@ function installLibWrapperPatches() {
     function (wrapped, name, scaleCorrection = 1) {
       return wrapped(name, safeScaleCorrection(scaleCorrection));
     }, "WRAPPER");
+
+  libWrapper.register(MODULE_ID, `${base}.createAssetsUVs`,
+    function (wrapped, ...args) {
+      ensureAtlasActive({ rebuildUVs: false });
+      return wrapped(...args);
+    }, "WRAPPER");
 }
 
 function installDirectPatches() {
@@ -2307,6 +2764,12 @@ function installDirectPatches() {
   const origGetUVs = TokenRing.getTextureUVs;
   TokenRing.getTextureUVs = function (name, scaleCorrection = 1) {
     return origGetUVs.call(this, name, safeScaleCorrection(scaleCorrection));
+  };
+
+  const origCreateAssetsUVs = TokenRing.createAssetsUVs;
+  TokenRing.createAssetsUVs = function (...args) {
+    ensureAtlasActive({ rebuildUVs: false });
+    return origCreateAssetsUVs.apply(this, args);
   };
 }
 
@@ -2373,6 +2836,14 @@ async function activateFlow() {
       return;
     }
 
+    // Clean slate for retry after a previously failed activation attempt.
+    failedSheets.delete(worldConfigId);
+    materialized.clear();
+    sheetSlots.clear();
+    pendingSlots.clear();
+    deferredFrameTextures.clear();
+    stagedTextures.clear();
+
     createAtlas();
 
     // Bake the world-default sheet first — everything falls back to it
@@ -2393,7 +2864,16 @@ async function activateFlow() {
       topLayerClasses = null;
     }
     foundry.canvas.placeables.tokens.TokenRing.tokenRingSamplerShader = CONFIG.Token.ring.shaderClass;
-    refreshUVs();
+    if (!refreshUVs()) {
+      try {
+        topLayerClasses?.setTopAtlas(null);
+        CONFIG.Token.ring.useConfig(worldConfigId);
+        foundry.canvas.placeables.tokens.TokenRing.tokenRingSamplerShader = CONFIG.Token.ring.shaderClass;
+        foundry.canvas.placeables.tokens.TokenRing.createAssetsUVs();
+      } catch { /* noop */ }
+      ui.notifications.warn(game.i18n.localize("MRINGS.WarnBuildFailed"));
+      return;
+    }
 
     booted = true;
     registerDaeIntegration(); // belt & braces if dae.ready raced ahead of us
@@ -2447,7 +2927,7 @@ function refreshActorTokens(actor, reason) {
 /** Check every placed token on the scene for an effective-pack change (e.g.
  * when a temporary ActiveEffect expires on combat/time advance). */
 function syncSceneTokenRings(reason) {
-  if (!booted) return;
+  if (!booted || !canvas.scene) return;
   let changed = false;
   for (const t of canvas.tokens?.placeables ?? []) {
     if (lastPackOf.has(t) && lastPackOf.get(t) === effectivePackOf(t)) continue;
@@ -2464,6 +2944,7 @@ function diffTouchesModuleFlags(flagsDiff) {
 
 Hooks.on("updateToken", (doc, changed) => {
   if (!booted || !changed) return;
+  if (!canvas.scene || (doc?.parent && doc.parent !== canvas.scene)) return;
   const resized = "width" in changed || "height" in changed;
   const flagTouched = diffTouchesModuleFlags(changed.flags);
   const ringToggled = foundry.utils.hasProperty(changed, "ring.enabled");
@@ -2495,6 +2976,7 @@ Hooks.on("updateActor", (actor, changed) => {
 
 Hooks.on("createToken", (doc) => {
   if (!booted) return;
+  if (!canvas.scene || (doc?.parent && doc.parent !== canvas.scene)) return;
   if (!ringShown(doc)) return;
   const t = canvas.tokens?.get(doc.id);
   if (t) scheduleTokenRefresh(t);
@@ -2511,11 +2993,34 @@ Hooks.on("drawToken", (token) => {
   scheduleTokenRefresh(token);
 });
 
-Hooks.on("deleteToken", () => scheduleEviction("token deleted"));
+Hooks.on("deleteToken", (doc) => {
+  if (!canvas.scene || (doc?.parent && doc.parent !== canvas.scene)) return;
+  scheduleEviction("token deleted");
+});
+Hooks.on("canvasTearDown", () => {
+  clearTimeout(evictDebounce);
+  evictDebounce = null;
+});
+Hooks.on("canvasInit", () => {
+  if (!booted) return;
+  // A new scene or level is a natural point to retry previously failed packs —
+  // clear before TokensLayer#_draw() so tokens on the new level can bake them.
+  for (const id of [...failedSheets.keys()]) if (sheetSources.has(id)) failedSheets.delete(id);
+  // Make sure the virtual spritesheet is pinned in PIXI cache + promiseCache
+  // before Canvas##loadTextures runs TextureLoader.loadSceneTextures().
+  ensureAtlasActive();
+});
+Hooks.on("canvasDraw", () => {
+  if (!booted) return;
+  // Re-assert cache & TokenRing.baseTexture after #loadTextures() and core's
+  // createAssetsUVs(), right before TokensLayer#_draw() builds token meshes.
+  ensureAtlasActive();
+});
 Hooks.on("canvasReady", () => {
   if (!booted) return;
-  // A new scene is a natural point to give failed packs another chance
-  for (const id of [...failedSheets.keys()]) if (sheetSources.has(id)) failedSheets.delete(id);
+  // Guard against any token whose ring UVs were captured before a mid-draw
+  // atlas commit swapped the base texture generation.
+  syncStaleTokenRings();
   scheduleEviction("scene ready");
 });
 // A closed config window takes its preview clone (and the pack it previewed) along
