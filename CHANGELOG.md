@@ -1,14 +1,12 @@
 # Changelog
 
-## 14.5.1
-
-- Integrated animated video subject selection (`.webm`, `.mp4`, etc.) directly into the native **Subject Texture** (`ring.subject.texture`) file picker in Token and Prototype Token configuration, removing the separate Subject Video row.
-
 ## 14.5.0
 
-- Added animated video subject support (`.webm`, `.mp4`, etc.) for Dynamic Token Rings via the new **Subject Video** field (`flags.multiple-rings.subjectVideo`) in Token and Prototype Token configuration, allowing a static portrait in `texture.src` alongside an animated pop-out video subject inside any dynamic ring.
+- Added native animated video subject support (`.webm`, `.mp4`, `.m4v`, `.ogv`) directly in the standard **Subject Texture** (`ring.subject.texture`) picker in Token and Prototype Token configuration, transparently storing video paths in `flags.multiple-rings.subjectVideo` at the `ClientDatabaseBackend` layer before server `IMAGE` validation.
+- Added compatibility with third-party token/appearance workflows (such as `SUtils` and `Showstopper`) via `PrototypeToken` derived data and ActiveEffect-aware subject video resolution.
 - Fixed video playback when a video is assigned directly to `texture.src` with Dynamic Token Ring enabled.
-- Optimized video lifecycle: synchronous preview texture reuse in TokenConfig (no static portrait flash), in-flight load deduplication, scene preload, and full video decoder cleanup on token destruction and scene teardown.
+- Hardened video lifecycle: preview texture borrowing and ownership transfer, muted autoplay fallback with `game.video.pending` pruning, level/visibility-scoped scene preloading, transition-token handling, and full video decoder cleanup on token destruction and scene teardown.
+- Optimized ring atlas lookups and variant caching (`ringRegistryByPack`, `bakedVariantsCache`, and per-token scale caps).
 
 ## 14.4.2
 
