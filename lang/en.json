@@ -6,5 +6,6 @@
   "MRINGS.WarnBuildFailed": "Multiple Rings: initialization failed",
   "MRINGS.WarnPatchFailed": "Multiple Rings: Foundry API changed; initialization failed.",
   "MRINGS.AEOverrideNote": "Ring overridden by an active effect",
-  "MRINGS.DAEDescription": "Choose a visual style for the token's dynamic ring."
+  "MRINGS.DAEDescription": "Choose a visual style for the token's dynamic ring.",
+  "MRINGS.SubjectVideoLabel": "Subject Video"
 }

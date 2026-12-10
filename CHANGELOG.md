@@ -1,5 +1,11 @@
 # Changelog
 
+## 14.5.0
+
+- Added animated video subject support (`.webm`, `.mp4`, etc.) for Dynamic Token Rings via the new **Subject Video** field (`flags.multiple-rings.subjectVideo`) in Token and Prototype Token configuration, allowing a static portrait in `texture.src` alongside an animated pop-out video subject inside any dynamic ring.
+- Fixed video playback when a video is assigned directly to `texture.src` with Dynamic Token Ring enabled.
+- Optimized video lifecycle: synchronous preview texture reuse in TokenConfig (no static portrait flash), in-flight load deduplication, scene preload, and full video decoder cleanup on token destruction and scene teardown.
+
 ## 14.4.2
 
 - Fixed token rings disappearing or shifting when switching between scene levels in Foundry VTT v14: kept atlas budgets scoped to all levels of the active scene, synchronized token ring UVs and shaders immediately on atlas commits, and populated all `PIXI.Assets` / `promiseCache` aliases so level switches and scene preloads no longer trigger 404 fetches for the virtual spritesheet.

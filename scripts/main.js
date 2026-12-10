@@ -2,7 +2,9 @@ import {buildTopLayerClasses, TOP_LAYER_EFFECT} from "./top-ring.mjs";
 
 const MODULE_ID = "multiple-rings";
 const RING_SELECT_ID = "multiple-rings-appearance-select";
+const SUBJECT_VIDEO_INPUT_ID = "multiple-rings-subject-video";
 const FLAG_PATH = `flags.${MODULE_ID}.ringAppearance`;
+const SUBJECT_VIDEO_FLAG_PATH = `flags.${MODULE_ID}.subjectVideo`;
 const TOKEN_FLAG_PATH = `token.${FLAG_PATH}`;
 const MEGA_ID = "mringsCombinedRings";
 const MEGA_SHEET_KEY = "multiple-rings-combined.json";
@@ -74,6 +76,8 @@ const lastUsed = new Map();        // cfgId -> Date.now()
 const topImageCache = new Map();   // overlay file url -> Promise<PIXI.Texture|null>
 const resolvedTopImages = new Map(); // overlay file url -> PIXI.Texture (after load)
 const lastPackOf = new WeakMap();  // Token -> pack id it asked for at its last draw
+const subjectVideoState = new WeakMap(); // Token -> { src, loadingSrc, texture, owned, generation }
+const activeSubjectVideoTokens = new Set(); // live Tokens holding an owned subject video texture
 
 // Atlas packing state
 let atlasCanvas = null;
@@ -291,6 +295,221 @@ function getOwnRingId(doc) {
   return normalizeRingValue(own) || null;
 }
 
+/** Own video subject path stored directly on `doc` (`.webm` / `.mp4` / etc.). */
+function getOwnSubjectVideo(doc) {
+  if (!doc) return "";
+  const raw = foundry.utils.getProperty(doc, SUBJECT_VIDEO_FLAG_PATH)
+    ?? foundry.utils.getProperty(doc._source, SUBJECT_VIDEO_FLAG_PATH);
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function hasVideoExtension(path) {
+  if (!path || typeof path !== "string") return false;
+  const clean = path.split(/[?#]/)[0].toLowerCase();
+  const ext = clean.includes(".") ? clean.slice(clean.lastIndexOf(".") + 1) : "";
+  const exts = globalThis.CONST?.VIDEO_FILE_EXTENSIONS;
+  if (exts && typeof exts === "object") return ext in exts;
+  return ext === "webm" || ext === "mp4" || ext === "m4v" || ext === "ogv";
+}
+
+function releaseVideoTexture(texture) {
+  if (!texture) return;
+  try {
+    const vid = game.video?.getVideoSource?.(texture);
+    if (vid) {
+      game.video.stop(vid);
+      vid.pause();
+      vid.removeAttribute("src");
+      vid.load();
+    }
+  } catch { /* noop */ }
+  try {
+    texture.baseTexture?.destroy?.();
+  } catch { /* noop */ }
+}
+
+function destroySubjectVideo(token) {
+  if (!token) return;
+  activeSubjectVideoTokens.delete(token);
+  const st = subjectVideoState.get(token);
+  if (!st) return;
+  st.generation = (st.generation ?? 0) + 1;
+  st.loadingSrc = null;
+  if (st.owned && st.texture) {
+    releaseVideoTexture(st.texture);
+  }
+  st.src = null;
+  st.texture = null;
+  st.owned = false;
+}
+
+function destroyAllSubjectVideos() {
+  for (const token of [...activeSubjectVideoTokens]) {
+    destroySubjectVideo(token);
+  }
+  activeSubjectVideoTokens.clear();
+}
+
+function preloadSceneSubjectVideos() {
+  const loadFn = foundry.canvas?.loadTexture ?? globalThis.loadTexture;
+  if (typeof loadFn !== "function") return;
+  const seen = new Set();
+  for (const doc of canvas.scene?.tokens ?? []) {
+    if (!doc?.ring?.enabled) continue;
+    const p = getOwnSubjectVideo(doc);
+    if (p && hasVideoExtension(p) && !seen.has(p)) {
+      seen.add(p);
+      Promise.resolve(loadFn(p)).catch(() => { /* handled on token draw */ });
+    }
+  }
+}
+
+function syncRingAfterVideoTexture(ring, token, mesh) {
+  if (!ring || !token || token.destroyed || !mesh || mesh.destroyed) return;
+  try {
+    if (typeof token._refreshMeshSizeAndScale === "function") {
+      token._refreshMeshSizeAndScale();
+    } else {
+      ring.configureSize({ fit: token.document?.texture?.fit ?? "contain" });
+    }
+    ring.configureVisuals();
+  } catch { /* noop */ }
+}
+
+function ensureVideoPlaying(token, texture) {
+  try {
+    const vid = game.video?.getVideoSource?.(texture);
+    if (!vid) return;
+    vid.muted = true;
+    vid.loop = true;
+    if (vid.paused) {
+      const randomize = token?.document?.getFlag?.("core", "randomizeVideo") !== false;
+      const offset = (randomize && Number.isFinite(vid.duration) && vid.currentTime === 0)
+        ? Math.random() * vid.duration
+        : vid.currentTime;
+      if (Number.isFinite(offset) && Number.isFinite(vid.duration)) {
+        vid.currentTime = Math.min(Math.max(offset, 0), vid.duration);
+      }
+      const p = vid.play?.();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {
+          try { game.video.play(vid, { volume: 0, offset }); } catch { /* noop */ }
+        });
+      }
+    }
+  } catch { /* noop */ }
+}
+
+function applySubjectVideo(ring, mesh) {
+  const token = ring?.token;
+  mesh ??= token?.mesh;
+  if (!token || token.destroyed || !mesh || mesh.destroyed || !token.document?.ring?.enabled) {
+    destroySubjectVideo(token);
+    return;
+  }
+
+  const doc = token.document;
+  const videoPath = getOwnSubjectVideo(doc);
+
+  // Case 1: explicit subject video flag (`flags.multiple-rings.subjectVideo`)
+  if (videoPath && hasVideoExtension(videoPath)) {
+    let st = subjectVideoState.get(token);
+    if (!st) {
+      st = { src: null, loadingSrc: null, texture: null, owned: false, generation: 0 };
+      subjectVideoState.set(token, st);
+    }
+    // Fast-path: already bound and playing — avoid redundant mesh/shader reconfiguration
+    if (st.src === videoPath && textureUsable(st.texture)) {
+      ensureVideoPlaying(token, st.texture);
+      if (mesh.texture !== st.texture) {
+        mesh.texture = st.texture;
+        syncRingAfterVideoTexture(ring, token, mesh);
+      }
+      return;
+    }
+    // Same video already loading in-flight — don't abort and duplicate cloneTexture
+    if (st.loadingSrc === videoPath) return;
+
+    // Preview clone (TokenConfig / drag preview): synchronously reuse the original
+    // token's already-playing video texture (owned: false) so opening TokenConfig
+    // never flashes the static fallback portrait for even a single frame.
+    const origSt = token._original ? subjectVideoState.get(token._original) : null;
+    if (origSt && origSt.src === videoPath && textureUsable(origSt.texture)) {
+      destroySubjectVideo(token);
+      st = subjectVideoState.get(token) ?? { src: null, loadingSrc: null, texture: null, owned: false, generation: 0 };
+      subjectVideoState.set(token, st);
+      st.src = videoPath;
+      st.texture = origSt.texture;
+      st.owned = false;
+      ensureVideoPlaying(token, origSt.texture);
+      if (mesh.texture !== origSt.texture) {
+        mesh.texture = origSt.texture;
+        syncRingAfterVideoTexture(ring, token, mesh);
+      }
+      return;
+    }
+
+    // Tear down any previous video texture before loading the new one
+    destroySubjectVideo(token);
+    st = subjectVideoState.get(token) ?? { src: null, loadingSrc: null, texture: null, owned: false, generation: 0 };
+    subjectVideoState.set(token, st);
+    const gen = ++st.generation;
+    st.loadingSrc = videoPath;
+
+    // If base video texture is already cached in PIXI, bind it synchronously while
+    // cloning so even a freshly placed token never flashes the static portrait.
+    const getTexFn = foundry.canvas?.getTexture ?? globalThis.getTexture;
+    const cachedBase = typeof getTexFn === "function" ? getTexFn(videoPath) : null;
+    if (textureUsable(cachedBase) && mesh.texture !== cachedBase) {
+      mesh.texture = cachedBase;
+      syncRingAfterVideoTexture(ring, token, mesh);
+    }
+
+    const loadFn = foundry.canvas?.loadTexture ?? globalThis.loadTexture;
+    if (typeof loadFn !== "function") {
+      st.loadingSrc = null;
+      return;
+    }
+
+    Promise.resolve(loadFn(videoPath)).then(async (baseTex) => {
+      if (st.generation !== gen || token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled) return;
+      const baseVid = game.video?.getVideoSource?.(baseTex);
+      let finalTex = baseTex;
+      let owned = false;
+      if (baseVid && typeof game.video?.cloneTexture === "function") {
+        finalTex = await game.video.cloneTexture(baseVid);
+        owned = true;
+      }
+      if (st.generation !== gen || token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled) {
+        if (owned) releaseVideoTexture(finalTex);
+        return;
+      }
+      st.loadingSrc = null;
+      st.src = videoPath;
+      st.texture = finalTex;
+      st.owned = owned;
+      if (owned) activeSubjectVideoTokens.add(token);
+      ensureVideoPlaying(token, finalTex);
+      token.mesh.texture = finalTex;
+      syncRingAfterVideoTexture(ring, token, token.mesh);
+    }).catch((err) => {
+      if (st.generation === gen) st.loadingSrc = null;
+      console.warn(`${MODULE_ID} | failed to load subject video "${videoPath}"`, err);
+    });
+    return;
+  }
+
+  // Case 2: video placed directly in `texture.src` with no separate static subject texture
+  destroySubjectVideo(token);
+  if (token.isVideo && textureUsable(token.texture)
+    && (!doc._source?.ring?.subject?.texture)
+    && mesh.texture !== token.texture) {
+    mesh.texture = token.texture;
+    ensureVideoPlaying(token, token.texture);
+    syncRingAfterVideoTexture(ring, token, mesh);
+  }
+}
+
 /**
  * Stored (non-effect) ring choice of a document: its own non-empty flag or,
  * when unset/Default (""), the actor's prototype token choice. Uses `baseActor`
@@ -446,6 +665,7 @@ function syncTokenRingNow(t) {
         }
         t.ring.configureVisuals();
       }
+      applySubjectVideo(t.ring, t.mesh);
     }
   } catch { /* noop */ }
   redrawToken(t);
@@ -2710,6 +2930,25 @@ function safeScaleCorrection(scaleCorrection) {
 
 function installLibWrapperPatches() {
   const base = "foundry.canvas.placeables.tokens.TokenRing";
+  libWrapper.register(MODULE_ID, `${base}.prototype.configure`,
+    function (wrapped, mesh) {
+      const result = wrapped(mesh);
+      applySubjectVideo(this, mesh);
+      return result;
+    }, "WRAPPER");
+
+  libWrapper.register(MODULE_ID, `${base}.prototype.clear`,
+    function (wrapped, ...args) {
+      destroySubjectVideo(this.token);
+      return wrapped(...args);
+    }, "WRAPPER");
+
+  libWrapper.register(MODULE_ID, "foundry.documents.TokenDocument.prototype.hasDistinctSubjectTexture",
+    function (wrapped) {
+      if (getOwnSubjectVideo(this)) return true;
+      return wrapped();
+    }, "MIXED");
+
   libWrapper.register(MODULE_ID, `${base}.prototype.configureSize`,
     function (wrapped, options) {
       return runConfigureSize(this, options, opts => wrapped(opts));
@@ -2743,6 +2982,31 @@ function installDirectPatches() {
   const TokenRing = foundry.canvas.placeables.tokens.TokenRing;
   if (TokenRing.prototype.__mringsDirect) return;
   TokenRing.prototype.__mringsDirect = true;
+
+  const origConfigure = TokenRing.prototype.configure;
+  TokenRing.prototype.configure = function (mesh) {
+    const result = origConfigure.call(this, mesh);
+    applySubjectVideo(this, mesh);
+    return result;
+  };
+
+  const origClear = TokenRing.prototype.clear;
+  TokenRing.prototype.clear = function (...args) {
+    destroySubjectVideo(this.token);
+    return origClear.apply(this, args);
+  };
+
+  const TDProto = foundry.documents?.TokenDocument?.prototype;
+  const distinctDesc = TDProto && Object.getOwnPropertyDescriptor(TDProto, "hasDistinctSubjectTexture");
+  if (distinctDesc?.get) {
+    Object.defineProperty(TDProto, "hasDistinctSubjectTexture", {
+      ...distinctDesc,
+      get() {
+        if (getOwnSubjectVideo(this)) return true;
+        return distinctDesc.get.call(this);
+      }
+    });
+  }
 
   const origConfigureSize = TokenRing.prototype.configureSize;
   TokenRing.prototype.configureSize = function (options) {
@@ -2942,18 +3206,43 @@ function diffTouchesModuleFlags(flagsDiff) {
   return !!flagsDiff && Object.keys(flagsDiff).some(k => k.replace(/^-=/, "") === MODULE_ID);
 }
 
+function diffTouchesSubjectVideo(flagsDiff) {
+  if (!flagsDiff) return false;
+  const mod = flagsDiff[MODULE_ID];
+  if (!mod || typeof mod !== "object") return false;
+  return Object.keys(mod).some(k => k.replace(/^-=/, "") === "subjectVideo");
+}
+
+function diffTouchesRingAppearance(flagsDiff) {
+  if (!flagsDiff) return false;
+  if (`-=${MODULE_ID}` in flagsDiff) return true;
+  const mod = flagsDiff[MODULE_ID];
+  if (!mod || typeof mod !== "object") return false;
+  return Object.keys(mod).some(k => k.replace(/^-=/, "") === "ringAppearance");
+}
+
 Hooks.on("updateToken", (doc, changed) => {
   if (!booted || !changed) return;
   if (!canvas.scene || (doc?.parent && doc.parent !== canvas.scene)) return;
   const resized = "width" in changed || "height" in changed;
-  const flagTouched = diffTouchesModuleFlags(changed.flags);
+  const ringFlagTouched = diffTouchesRingAppearance(changed.flags);
+  const videoFlagTouched = diffTouchesSubjectVideo(changed.flags);
   const ringToggled = foundry.utils.hasProperty(changed, "ring.enabled");
   const actorSwapped = "actorId" in changed || "actorLink" in changed;
-  if (!resized && !flagTouched && !ringToggled && !actorSwapped) return;
+  if (!resized && !ringFlagTouched && !videoFlagTouched && !ringToggled && !actorSwapped) return;
+
+  const t = canvas.tokens?.get(doc.id);
+  // Video-only flag change does not affect the ring atlas budget at all
+  if (videoFlagTouched && !resized && !ringFlagTouched && !ringToggled && !actorSwapped) {
+    if (t && t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
+      t.ring.configure(t.mesh);
+    }
+    return;
+  }
+
   // Resize in either direction changes the budget: growth may need new
   // variants, shrink frees the frames and density the token no longer needs
   scheduleEviction("token ring changed");
-  const t = canvas.tokens?.get(doc.id);
   if (resized && t) {
     // Core animates width/height over 1000ms (past EVICT_DEBOUNCE_MS) under
     // `movementAnimationPromise` (v14) / `animationName` (v13); re-run
@@ -2965,7 +3254,12 @@ Hooks.on("updateToken", (doc, changed) => {
   }
   // Core redraws on size/ring toggles itself; a changed ring choice is
   // invisible to core and needs an explicit redraw
-  if (t) scheduleTokenRefresh(t, { force: flagTouched || actorSwapped });
+  if (t) {
+    if (videoFlagTouched && t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
+      t.ring.configure(t.mesh);
+    }
+    scheduleTokenRefresh(t, { force: ringFlagTouched || actorSwapped });
+  }
 });
 
 Hooks.on("updateActor", (actor, changed) => {
@@ -2993,6 +3287,10 @@ Hooks.on("drawToken", (token) => {
   scheduleTokenRefresh(token);
 });
 
+Hooks.on("destroyToken", (token) => {
+  destroySubjectVideo(token);
+});
+
 Hooks.on("deleteToken", (doc) => {
   if (!canvas.scene || (doc?.parent && doc.parent !== canvas.scene)) return;
   scheduleEviction("token deleted");
@@ -3000,6 +3298,7 @@ Hooks.on("deleteToken", (doc) => {
 Hooks.on("canvasTearDown", () => {
   clearTimeout(evictDebounce);
   evictDebounce = null;
+  destroyAllSubjectVideos();
 });
 Hooks.on("canvasInit", () => {
   if (!booted) return;
@@ -3009,6 +3308,7 @@ Hooks.on("canvasInit", () => {
   // Make sure the virtual spritesheet is pinned in PIXI cache + promiseCache
   // before Canvas##loadTextures runs TextureLoader.loadSceneTextures().
   ensureAtlasActive();
+  preloadSceneSubjectVideos();
 });
 Hooks.on("canvasDraw", () => {
   if (!booted) return;
@@ -3340,11 +3640,41 @@ function injectRingSelect(app, element) {
     }
 
     const textureRow = ringFieldset.querySelector('[name="ring.subject.texture"]')?.closest(".form-group");
-    if (textureRow && textureRow.parentElement === ringFieldset) textureRow.after(row);
-    else {
+
+    // Subject Video file-picker (`flags.multiple-rings.subjectVideo`) for animated WebM/MP4 subjects
+    const videoRow = document.createElement("div");
+    videoRow.className = "form-group";
+    const videoLabel = document.createElement("label");
+    videoLabel.textContent = game.i18n.localize("MRINGS.SubjectVideoLabel");
+    videoLabel.htmlFor = SUBJECT_VIDEO_INPUT_ID;
+    const videoFields = document.createElement("div");
+    videoFields.className = "form-fields";
+    const videoPicker = document.createElement("file-picker");
+    videoPicker.id = SUBJECT_VIDEO_INPUT_ID;
+    videoPicker.setAttribute("name", SUBJECT_VIDEO_FLAG_PATH);
+    videoPicker.setAttribute("type", "video");
+    const currentVideo = getOwnSubjectVideo(doc);
+    if (currentVideo) {
+      videoPicker.setAttribute("value", currentVideo);
+    }
+    videoPicker.addEventListener("change", () => {
+      setTimeout(() => {
+        for (const t of canvas.tokens?.preview?.children ?? []) {
+          if (t?.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
+            t.ring.configure(t.mesh);
+          }
+        }
+      }, 0);
+    });
+    videoFields.appendChild(videoPicker);
+    videoRow.append(videoLabel, videoFields);
+
+    if (textureRow && textureRow.parentElement === ringFieldset) {
+      textureRow.after(videoRow, row);
+    } else {
       const anchor = ringFieldset.querySelector('[name="ring.subject.scale"]')?.closest(".form-group");
-      if (anchor && anchor.parentElement === ringFieldset) anchor.before(row);
-      else ringFieldset.appendChild(row);
+      if (anchor && anchor.parentElement === ringFieldset) anchor.before(videoRow, row);
+      else ringFieldset.append(videoRow, row);
     }
     return true;
   } catch (e) {
