@@ -1,5 +1,9 @@
 # Changelog
 
+## 14.5.1
+
+- Integrated animated video subject selection (`.webm`, `.mp4`, etc.) directly into the native **Subject Texture** (`ring.subject.texture`) file picker in Token and Prototype Token configuration, removing the separate Subject Video row.
+
 ## 14.5.0
 
 - Added animated video subject support (`.webm`, `.mp4`, etc.) for Dynamic Token Rings via the new **Subject Video** field (`flags.multiple-rings.subjectVideo`) in Token and Prototype Token configuration, allowing a static portrait in `texture.src` alongside an animated pop-out video subject inside any dynamic ring.

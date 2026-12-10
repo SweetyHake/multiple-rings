@@ -2,7 +2,6 @@ import {buildTopLayerClasses, TOP_LAYER_EFFECT} from "./top-ring.mjs";
 
 const MODULE_ID = "multiple-rings";
 const RING_SELECT_ID = "multiple-rings-appearance-select";
-const SUBJECT_VIDEO_INPUT_ID = "multiple-rings-subject-video";
 const FLAG_PATH = `flags.${MODULE_ID}.ringAppearance`;
 const SUBJECT_VIDEO_FLAG_PATH = `flags.${MODULE_ID}.subjectVideo`;
 const TOKEN_FLAG_PATH = `token.${FLAG_PATH}`;
@@ -3641,40 +3640,65 @@ function injectRingSelect(app, element) {
 
     const textureRow = ringFieldset.querySelector('[name="ring.subject.texture"]')?.closest(".form-group");
 
-    // Subject Video file-picker (`flags.multiple-rings.subjectVideo`) for animated WebM/MP4 subjects
-    const videoRow = document.createElement("div");
-    videoRow.className = "form-group";
-    const videoLabel = document.createElement("label");
-    videoLabel.textContent = game.i18n.localize("MRINGS.SubjectVideoLabel");
-    videoLabel.htmlFor = SUBJECT_VIDEO_INPUT_ID;
-    const videoFields = document.createElement("div");
-    videoFields.className = "form-fields";
-    const videoPicker = document.createElement("file-picker");
-    videoPicker.id = SUBJECT_VIDEO_INPUT_ID;
-    videoPicker.setAttribute("name", SUBJECT_VIDEO_FLAG_PATH);
-    videoPicker.setAttribute("type", "video");
-    const currentVideo = getOwnSubjectVideo(doc);
-    if (currentVideo) {
-      videoPicker.setAttribute("value", currentVideo);
-    }
-    videoPicker.addEventListener("change", () => {
-      setTimeout(() => {
-        for (const t of canvas.tokens?.preview?.children ?? []) {
-          if (t?.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
-            t.ring.configure(t.mesh);
+    // Wrap `_processFormData` BEFORE setting `subjectPicker.value` so any
+    // change/preview validation triggered during injection already routes
+    // video paths into `flags.multiple-rings.subjectVideo`.
+    if (app && typeof app._processFormData === "function" && !app.__mringsProcessFormDataWrapped) {
+      app.__mringsProcessFormDataWrapped = true;
+      const origProcessFormData = app._processFormData.bind(app);
+      app._processFormData = function (event, form, formData) {
+        const submitData = origProcessFormData(event, form, formData);
+        if (submitData && typeof submitData === "object") {
+          const rawSubj = foundry.utils.getProperty(submitData, "ring.subject.texture");
+          if (typeof rawSubj === "string" && hasVideoExtension(rawSubj)) {
+            foundry.utils.setProperty(submitData, SUBJECT_VIDEO_FLAG_PATH, rawSubj.trim());
+            foundry.utils.setProperty(submitData, "ring.subject.texture", null);
+          } else if (rawSubj !== undefined) {
+            foundry.utils.setProperty(submitData, SUBJECT_VIDEO_FLAG_PATH, "");
           }
         }
-      }, 0);
-    });
-    videoFields.appendChild(videoPicker);
-    videoRow.append(videoLabel, videoFields);
+        return submitData;
+      };
+    }
+
+    // Enhance native `ring.subject.texture` file-picker to accept video files (.webm/.mp4)
+    // seamlessly without adding an extra UI row. Video paths are transparently routed to
+    // `flags.multiple-rings.subjectVideo` in `_processFormData` so core's IMAGE-only server
+    // validation on `ring.subject.texture` stays satisfied.
+    const subjectPicker = ringFieldset.querySelector('[name="ring.subject.texture"]');
+    if (subjectPicker) {
+      if (subjectPicker.getAttribute("type") !== "imagevideo") {
+        subjectPicker.setAttribute("type", "imagevideo");
+        try { subjectPicker.type = "imagevideo"; } catch { /* noop */ }
+      }
+      const currentVideo = getOwnSubjectVideo(doc);
+      if (currentVideo && !subjectPicker.value) {
+        try {
+          subjectPicker.value = currentVideo;
+        } catch {
+          subjectPicker.setAttribute("value", currentVideo);
+        }
+      }
+      if (!subjectPicker.__mringsVideoBound) {
+        subjectPicker.__mringsVideoBound = true;
+        subjectPicker.addEventListener("change", () => {
+          setTimeout(() => {
+            for (const t of canvas.tokens?.preview?.children ?? []) {
+              if (t?.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
+                t.ring.configure(t.mesh);
+              }
+            }
+          }, 0);
+        });
+      }
+    }
 
     if (textureRow && textureRow.parentElement === ringFieldset) {
-      textureRow.after(videoRow, row);
+      textureRow.after(row);
     } else {
       const anchor = ringFieldset.querySelector('[name="ring.subject.scale"]')?.closest(".form-group");
-      if (anchor && anchor.parentElement === ringFieldset) anchor.before(videoRow, row);
-      else ringFieldset.append(videoRow, row);
+      if (anchor && anchor.parentElement === ringFieldset) anchor.before(row);
+      else ringFieldset.appendChild(row);
     }
     return true;
   } catch (e) {

@@ -6,6 +6,5 @@
   "MRINGS.WarnBuildFailed": "Multiple Rings: Ошибка инициализации",
   "MRINGS.WarnPatchFailed": "Multiple Rings: API Foundry изменилось; ошибка инициализации.",
   "MRINGS.AEOverrideNote": "Кольцо переопределено активным эффектом",
-  "MRINGS.DAEDescription": "Выберите визуальный стиль динамического кольца токена.",
-  "MRINGS.SubjectVideoLabel": "Видео субъекта"
+  "MRINGS.DAEDescription": "Выберите визуальный стиль динамического кольца токена."
 }
