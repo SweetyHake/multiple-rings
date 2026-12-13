@@ -1,5 +1,10 @@
 # Changelog
 
+## 14.5.1
+
+- Wait for decoded video frames (`waitForVideoFrameReady`) before swapping token subject textures so animated video subjects never blink blank on load
+- Migrate all core and video ring wrappers exclusively to `libWrapper` and move `lib-wrapper` to required dependencies
+
 ## 14.5.0
 
 - Added native animated video subject support (`.webm`, `.mp4`, `.m4v`, `.ogv`) directly in the standard **Subject Texture** (`ring.subject.texture`) picker in Token and Prototype Token configuration, transparently storing video paths in `flags.multiple-rings.subjectVideo` at the `ClientDatabaseBackend` layer before server `IMAGE` validation.

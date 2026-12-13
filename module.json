@@ -1,18 +1,17 @@
 {
   "id": "multiple-rings",
   "title": "Multiple Rings",
-  "version": "14.5.0",
+  "version": "14.5.1",
   "compatibility": {
     "minimum": "13",
     "verified": "14",
     "maximum": "14"
   },
   "relationships": {
-    "recommends": [
+    "requires": [
       {
         "id": "lib-wrapper",
         "type": "module",
-        "reason": "Cooperative patching with other modules; without it the module patches TokenRing directly.",
         "compatibility": {}
       }
     ]

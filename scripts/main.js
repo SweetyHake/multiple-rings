@@ -152,23 +152,26 @@ Hooks.on("initializeDynamicTokenRingConfig", (ringConfig) => {
   }
 });
 
+let labelsWrapperInstalled = false;
 function hideInternalConfig() {
+  if (labelsWrapperInstalled) return;
   try {
-    const inst = globalThis.CONFIG?.Token?.ring;
-    if (!inst || inst.__mringsLabelsPatched) return;
-    const proto = Object.getPrototypeOf(inst);
-    const desc = Object.getOwnPropertyDescriptor(proto, "configLabels");
+    if (typeof globalThis.libWrapper?.register !== "function") return;
+    const proto = foundry.canvas?.placeables?.tokens?.TokenRingConfig?.prototype;
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, "configLabels");
     if (!desc?.get) return;
-    Object.defineProperty(proto, "configLabels", {
-      ...desc,
-      get() {
-        const labels = desc.get.call(this);
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.placeables.tokens.TokenRingConfig.prototype.configLabels",
+      function (wrapped) {
+        const labels = wrapped();
         if (!labels || typeof labels !== "object") return labels;
         const { [MEGA_ID]: _hidden, ...rest } = labels;
         return rest;
-      }
-    });
-    inst.__mringsLabelsPatched = true;
+      },
+      "WRAPPER"
+    );
+    labelsWrapperInstalled = true;
   } catch (e) {
     console.warn(`${MODULE_ID} | failed to hide internal ring config`, e);
   }
@@ -611,6 +614,38 @@ function hasPendingVideo(vid) {
   return false;
 }
 
+function waitForVideoFrameReady(texture, timeoutMs = 500) {
+  const vid = game.video?.getVideoSource?.(texture);
+  if (!vid) return Promise.resolve();
+  if (vid.readyState >= 2 && !vid.seeking) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      vid.removeEventListener("seeked", onReady);
+      vid.removeEventListener("loadeddata", onReady);
+      vid.removeEventListener("canplay", onReady);
+      vid.removeEventListener("error", done);
+      resolve();
+    };
+    const onReady = () => {
+      if (vid.readyState >= 2 && !vid.seeking) done();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    vid.addEventListener("seeked", onReady);
+    vid.addEventListener("loadeddata", onReady);
+    vid.addEventListener("canplay", onReady);
+    vid.addEventListener("error", done, { once: true });
+    if (typeof vid.requestVideoFrameCallback === "function") {
+      vid.requestVideoFrameCallback(() => {
+        if (vid.readyState >= 2 && !vid.seeking) done();
+      });
+    }
+  });
+}
+
 function ensureVideoPlaying(token, texture, { randomize = true } = {}) {
   try {
     const vid = game.video?.getVideoSource?.(texture);
@@ -825,13 +860,22 @@ function applySubjectVideo(ring, mesh, { skipSync = false } = {}) {
         if (owned) releaseVideoTexture(finalTex);
         return;
       }
+      // Start playback & seek off-screen first, then wait until the decoded frame is ready
+      // (readyState >= 2 && !seeking) before swapping mesh.texture so the token never blinks blank.
+      ensureVideoPlaying(token, finalTex);
+      await waitForVideoFrameReady(finalTex);
+      if (st.generation !== gen || token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
+        || (token.document.hidden && !game.user?.isGM)) {
+        if (owned) releaseVideoTexture(finalTex);
+        return;
+      }
+      finalTex.baseTexture?.update?.();
       st.loadingSrc = null;
       st.src = videoPath;
       st.texture = finalTex;
       st.owned = owned;
       if (owned) activeSubjectVideoTokens.add(token);
       else activeSubjectVideoTokens.delete(token);
-      ensureVideoPlaying(token, finalTex);
       token.mesh.texture = finalTex;
       if (prevOwned && prevTex && prevTex !== finalTex) {
         const borrower = findPreviewBorrower(prevTex, token);
@@ -3317,10 +3361,11 @@ function runConfigureSize(ring, options, callOriginal) {
 }
 
 function ringDataBySize(size, original) {
-  if (!isMegaConfigActive()) return original(size);
+  const base = original(size);
+  if (!isMegaConfigActive()) return base;
   const picked = pickRingData(currentAllowed(), Number.isFinite(size) ? size : 1);
   if (picked) return { ...picked.ring, colorBand: foundry.utils.deepClone(picked.ring.colorBand) };
-  return original(size);
+  return base;
 }
 
 /** NaN scaleCorrection (e.g. a config-preview clone whose subject texture
@@ -3367,10 +3412,11 @@ function installEarlyVideoLibWrapperPatches() {
 
     if (foundry.documents?.TokenDocument?.prototype) {
       reg("foundry.documents.TokenDocument.prototype.hasDistinctSubjectTexture", function (wrapped) {
+        const base = wrapped();
         const sv = getEffectiveSubjectVideo(this);
         if (sv && hasVideoExtension(sv)) return true;
-        return wrapped();
-      }, "MIXED");
+        return base;
+      }, "WRAPPER");
 
       reg("foundry.documents.TokenDocument.prototype.prepareDerivedData", function (wrapped, ...args) {
         const result = wrapped(...args);
@@ -3407,92 +3453,19 @@ function installEarlyVideoLibWrapperPatches() {
   }
 }
 
-function installEarlyVideoDirectPatches() {
-  const TokenRing = foundry.canvas?.placeables?.tokens?.TokenRing;
-  if (TokenRing?.prototype && !TokenRing.prototype.__mringsVideoDirect) {
-    TokenRing.prototype.__mringsVideoDirect = true;
-    const origConfigure = TokenRing.prototype.configure;
-    TokenRing.prototype.configure = function (mesh) {
-      const result = origConfigure.call(this, mesh);
-      applySubjectVideo(this, mesh);
-      return result;
-    };
-    const origClear = TokenRing.prototype.clear;
-    TokenRing.prototype.clear = function (...args) {
-      destroySubjectVideo(this.token);
-      return origClear.apply(this, args);
-    };
-  }
-
-  const TDProto = foundry.documents?.TokenDocument?.prototype;
-  if (TDProto && !TDProto.__mringsVideoDirect) {
-    TDProto.__mringsVideoDirect = true;
-    const distinctDesc = Object.getOwnPropertyDescriptor(TDProto, "hasDistinctSubjectTexture");
-    if (distinctDesc?.get) {
-      Object.defineProperty(TDProto, "hasDistinctSubjectTexture", {
-        ...distinctDesc,
-        get() {
-          const sv = getEffectiveSubjectVideo(this);
-          if (sv && hasVideoExtension(sv)) return true;
-          return distinctDesc.get.call(this);
-        }
-      });
-    }
-    if (typeof TDProto.prepareDerivedData === "function") {
-      const origPrepareDerived = TDProto.prepareDerivedData;
-      TDProto.prepareDerivedData = function (...args) {
-        const result = origPrepareDerived.apply(this, args);
-        applyDerivedSubjectVideo(this);
-        return result;
-      };
-    }
-  }
-
-  const PTProto = foundry.data?.PrototypeToken?.prototype;
-  if (PTProto && !PTProto.__mringsVideoDirect && typeof PTProto._initialize === "function") {
-    PTProto.__mringsVideoDirect = true;
-    const origPtInit = PTProto._initialize;
-    PTProto._initialize = function (...args) {
-      const result = origPtInit.apply(this, args);
-      applyDerivedSubjectVideo(this);
-      return result;
-    };
-  }
-
-  const CDBProto = foundry.data?.ClientDatabaseBackend?.prototype;
-  if (CDBProto && !CDBProto.__mringsDirect) {
-    CDBProto.__mringsDirect = true;
-    const origUpdateDocs = CDBProto._updateDocuments;
-    CDBProto._updateDocuments = function (documentClass, operation, user) {
-      rewriteSubjectVideoOperation(documentClass, operation, "updates");
-      return origUpdateDocs.call(this, documentClass, operation, user);
-    };
-    const origCreateDocs = CDBProto._createDocuments;
-    CDBProto._createDocuments = function (documentClass, operation, user) {
-      rewriteSubjectVideoOperation(documentClass, operation, "data");
-      return origCreateDocs.call(this, documentClass, operation, user);
-    };
-  }
-}
-
 function installEarlyVideoPatches() {
   if (earlyVideoPatchesInstalled) return;
-  if (globalThis.libWrapper) {
-    try {
-      installEarlyVideoLibWrapperPatches();
-      earlyVideoPatchesInstalled = true;
-      console.log(`${MODULE_ID} | early video patches installed via libWrapper`);
-      return;
-    } catch (e) {
-      console.warn(`${MODULE_ID} | early video libWrapper registration failed, using direct patch`, e);
-    }
+  if (typeof globalThis.libWrapper?.register !== "function") return;
+  try {
+    installEarlyVideoLibWrapperPatches();
+    earlyVideoPatchesInstalled = true;
+    console.log(`${MODULE_ID} | early video patches installed via libWrapper`);
+  } catch (e) {
+    console.error(`${MODULE_ID} | early video libWrapper registration failed`, e);
   }
-  installEarlyVideoDirectPatches();
-  earlyVideoPatchesInstalled = true;
-  console.log(`${MODULE_ID} | early video patches installed directly`);
 }
 
-Hooks.once("init", installEarlyVideoPatches);
+Hooks.once("setup", installEarlyVideoPatches);
 Hooks.once("ready", installEarlyVideoPatches);
 
 // Backstop for other modules mutating `ring.subject.texture` inside preUpdate/preCreate hooks
@@ -3526,12 +3499,12 @@ function installLibWrapperPatches() {
     reg(`${base}.prototype.configureSize`,
       function (wrapped, options) {
         return runConfigureSize(this, options, opts => wrapped(opts));
-      }, "MIXED");
+      }, "WRAPPER");
 
     reg(`${base}.getRingDataBySize`,
       function (wrapped, size) {
         return ringDataBySize(size, wrapped);
-      }, "MIXED");
+      }, "WRAPPER");
 
     reg(`${base}.prototype.configureVisuals`,
       function (wrapped, ...args) {
@@ -3560,58 +3533,19 @@ function installLibWrapperPatches() {
   }
 }
 
-function installDirectPatches() {
-  const TokenRing = foundry.canvas.placeables.tokens.TokenRing;
-  if (TokenRing.prototype.__mringsDirect) return;
-  TokenRing.prototype.__mringsDirect = true;
-
-  const origConfigureSize = TokenRing.prototype.configureSize;
-  TokenRing.prototype.configureSize = function (options) {
-    return runConfigureSize(this, options, opts => origConfigureSize.call(this, opts));
-  };
-
-  const origConfigureVisuals = TokenRing.prototype.configureVisuals;
-  TokenRing.prototype.configureVisuals = function (...args) {
-    const result = origConfigureVisuals.apply(this, args);
-    syncTopLayerBit(this);
-    return result;
-  };
-
-  const origLookup = TokenRing.getRingDataBySize;
-  TokenRing.getRingDataBySize = function (size) {
-    return ringDataBySize(size, s => origLookup.call(this, s));
-  };
-
-  const origGetUVs = TokenRing.getTextureUVs;
-  TokenRing.getTextureUVs = function (name, scaleCorrection = 1) {
-    return origGetUVs.call(this, name, safeScaleCorrection(scaleCorrection));
-  };
-
-  const origCreateAssetsUVs = TokenRing.createAssetsUVs;
-  TokenRing.createAssetsUVs = function (...args) {
-    ensureAtlasActive({ rebuildUVs: false });
-    return origCreateAssetsUVs.apply(this, args);
-  };
-}
-
 function installPatches() {
   installEarlyVideoPatches();
   if (wrappersInstalled) return;
   if (!featureDetect(foundry.canvas?.placeables?.tokens?.TokenRing)) return;
+  if (typeof globalThis.libWrapper?.register !== "function") return;
 
-  if (globalThis.libWrapper) {
-    try {
-      installLibWrapperPatches();
-      wrappersInstalled = true;
-      console.log(`${MODULE_ID} | patches installed via libWrapper`);
-      return;
-    } catch (e) {
-      console.warn(`${MODULE_ID} | libWrapper registration failed, using direct patch`, e);
-    }
+  try {
+    installLibWrapperPatches();
+    wrappersInstalled = true;
+    console.log(`${MODULE_ID} | patches installed via libWrapper`);
+  } catch (e) {
+    console.error(`${MODULE_ID} | libWrapper registration failed`, e);
   }
-  installDirectPatches();
-  wrappersInstalled = true;
-  console.log(`${MODULE_ID} | patches installed directly`);
 }
 
 /* ------------------------------------------------------------------ */
