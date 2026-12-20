@@ -620,10 +620,14 @@ function waitForVideoFrameReady(texture, timeoutMs = 500) {
   if (vid.readyState >= 2 && !vid.seeking) return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
+    let rvfcId = null;
     const done = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (rvfcId !== null && typeof vid.cancelVideoFrameCallback === "function") {
+        try { vid.cancelVideoFrameCallback(rvfcId); } catch { /* noop */ }
+      }
       vid.removeEventListener("seeked", onReady);
       vid.removeEventListener("loadeddata", onReady);
       vid.removeEventListener("canplay", onReady);
@@ -639,8 +643,9 @@ function waitForVideoFrameReady(texture, timeoutMs = 500) {
     vid.addEventListener("canplay", onReady);
     vid.addEventListener("error", done, { once: true });
     if (typeof vid.requestVideoFrameCallback === "function") {
-      vid.requestVideoFrameCallback(() => {
-        if (vid.readyState >= 2 && !vid.seeking) done();
+      rvfcId = vid.requestVideoFrameCallback(() => {
+        rvfcId = null;
+        if (!settled && vid.readyState >= 2 && !vid.seeking) done();
       });
     }
   });
@@ -731,12 +736,16 @@ function releaseSubjectVideoForStatic(ring, token, mesh, { skipSync = false } = 
   const gen = ++st.generation;
   st.loadingSrc = targetSrc;
   Promise.resolve(loadFn(targetSrc)).then((staticTex) => {
-    if (st.generation !== gen || token.destroyed || !token.mesh || token.mesh.destroyed) return;
+    if (st.generation !== gen) return;
+    st.loadingSrc = null;
+    if (token.destroyed || !token.mesh || token.mesh.destroyed) return;
     if (textureUsable(staticTex)) token.mesh.texture = staticTex;
     destroySubjectVideo(token);
     syncRingAfterVideoTexture(ring, token, token.mesh);
   }).catch(() => {
-    if (st.generation !== gen || token.destroyed) return;
+    if (st.generation !== gen) return;
+    st.loadingSrc = null;
+    if (token.destroyed) return;
     if (token.mesh && !token.mesh.destroyed && textureUsable(token.texture) && token.texture !== st.texture) {
       token.mesh.texture = token.texture;
     }
@@ -846,17 +855,31 @@ function applySubjectVideo(ring, mesh, { skipSync = false } = {}) {
     }
 
     Promise.resolve(loadFn(videoPath)).then(async (baseTex) => {
-      if (st.generation !== gen || token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled) return;
-      if (token.document.hidden && !game.user?.isGM) return;
+      if (st.generation !== gen) return;
+      if (token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
+        || (token.document.hidden && !game.user?.isGM)) {
+        st.loadingSrc = null;
+        return;
+      }
       const baseVid = game.video?.getVideoSource?.(baseTex);
       let finalTex = baseTex;
       let owned = false;
       if (baseVid && typeof game.video?.cloneTexture === "function") {
         finalTex = await game.video.cloneTexture(baseVid);
-        owned = true;
+        if (textureUsable(finalTex)) {
+          owned = true;
+        } else {
+          if (finalTex) releaseVideoTexture(finalTex);
+          finalTex = baseTex;
+        }
       }
-      if (st.generation !== gen || token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
+      if (st.generation !== gen) {
+        if (owned) releaseVideoTexture(finalTex);
+        return;
+      }
+      if (token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
         || (token.document.hidden && !game.user?.isGM)) {
+        st.loadingSrc = null;
         if (owned) releaseVideoTexture(finalTex);
         return;
       }
@@ -864,8 +887,18 @@ function applySubjectVideo(ring, mesh, { skipSync = false } = {}) {
       // (readyState >= 2 && !seeking) before swapping mesh.texture so the token never blinks blank.
       ensureVideoPlaying(token, finalTex);
       await waitForVideoFrameReady(finalTex);
-      if (st.generation !== gen || token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
+      if (st.generation !== gen) {
+        if (owned) releaseVideoTexture(finalTex);
+        return;
+      }
+      if (token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
         || (token.document.hidden && !game.user?.isGM)) {
+        st.loadingSrc = null;
+        if (owned) releaseVideoTexture(finalTex);
+        return;
+      }
+      if (!textureUsable(finalTex)) {
+        st.loadingSrc = null;
         if (owned) releaseVideoTexture(finalTex);
         return;
       }
@@ -1104,9 +1137,13 @@ function syncStaleTokenRings() {
           syncTokenRingNow(t);
           continue;
         }
-        if (wantVariants.size && !wantVariants.has(name) && [...wantVariants].some(k => !!tData[k])) {
-          syncTokenRingNow(t);
-          continue;
+        if (wantVariants.size && !wantVariants.has(name)) {
+          let hasAnyDrawable = false;
+          for (const k of wantVariants) { if (tData[k]) { hasAnyDrawable = true; break; } }
+          if (hasAnyDrawable) {
+            syncTokenRingNow(t);
+            continue;
+          }
         }
       }
     }
@@ -1513,18 +1550,17 @@ function sceneRingWearers() {
 }
 
 /** True while any token on the current scene (any level) or open preview renders the given pack. */
-function packHasWearers(cfgId) {
-  for (const t of sceneRingWearers()) {
+function packHasWearers(cfgId, wearers = sceneRingWearers()) {
+  for (const t of wearers) {
     if (ringShown(t) && effectivePackOf(t) === cfgId) return true;
   }
   return false;
 }
 
 /** Base keys of the size variants tokens on the current scene actually use in a pack. */
-function neededVariants(cfgId) {
+function neededVariants(cfgId, wearers = sceneRingWearers()) {
   const set = new Set();
-  const allowed = sheetFrameIds.get(cfgId);
-  for (const t of sceneRingWearers()) {
+  for (const t of wearers) {
     if (!ringShown(t)) continue; // core renders no ring
     if (effectivePackOf(t) !== cfgId) continue;
     const cur = tokenRingSize(t);
@@ -1549,10 +1585,10 @@ function neededVariants(cfgId) {
 }
 
 /** True when a baked pack holds size variants no current wearer needs anymore. */
-function hasUnusedVariants(cfgId) {
+function hasUnusedVariants(cfgId, wearers = sceneRingWearers()) {
   const baked = bakedVariantsOf(cfgId);
   if (!baked.size) return false;
-  const needed = neededVariants(cfgId);
+  const needed = neededVariants(cfgId, wearers);
   if (cfgId === worldConfigId) {
     const key = resolveVariantKey(cfgId, 1);
     if (key) needed.add(key);
@@ -1592,7 +1628,7 @@ function tokenScaleCap(cfgId, token) {
   return maxCap > 0 ? Math.min(1, maxCap) : 1;
 }
 
-function packScaleCap(cfgId, rects = bakeRects(cfgId)) {
+function packScaleCap(cfgId, rects = bakeRects(cfgId), wearers = sceneRingWearers()) {
   if (!rects.length) return 1;
   let frameByVariant = sheetSources.get(cfgId)?.frameByVariant;
   if (!frameByVariant) {
@@ -1612,7 +1648,7 @@ function packScaleCap(cfgId, rects = bakeRects(cfgId)) {
     const frameSide = vKey ? frameByVariant.get(vKey) : 0;
     if (frameSide > 0) maxCap = Math.max(maxCap, (pxPerCell * size) / frameSide);
   };
-  for (const t of sceneRingWearers()) {
+  for (const t of wearers) {
     if (!ringShown(t) || effectivePackOf(t) !== cfgId) continue;
     considerSize(tokenRingSize(t));
     considerSize(tokenTargetRingSize(t));
@@ -2912,20 +2948,22 @@ async function evictUnplaced(reason = "manual") {
   await waitForIdleAtlas();
   if (!canvas.ready || !canvas.scene) return;
   if (canvas.loading || rebuildInProgress) return scheduleEviction(reason);
+  const wearers = sceneRingWearers();
   const victims = [...materialized.keys()].filter(id =>
     id !== worldConfigId
     && !pendingSheets.has(id)  // don't yank packs that are mid-bake
     && !variantJobs.has(id)
-    && !packHasWearers(id));
+    && !packHasWearers(id, wearers));
   // Demand can also shrink without a pack leaving: a token got smaller (or a
   // larger wearer left while a smaller one still wears the pack), so its
   // needed size variants or density cap dropped below what was baked
+  const victimSet = new Set(victims);
   const overshot = [...materialized.keys()].filter(id =>
-    !victims.includes(id)
+    !victimSet.has(id)
     && !pendingSheets.has(id)
     && !variantJobs.has(id)
-    && ((appliedScaleCaps.has(id) && appliedScaleCaps.get(id) > packScaleCap(id) + 1e-6)
-      || hasUnusedVariants(id)));
+    && ((appliedScaleCaps.has(id) && appliedScaleCaps.get(id) > packScaleCap(id, undefined, wearers) + 1e-6)
+      || hasUnusedVariants(id, wearers)));
   if (!victims.length && !overshot.length) return;
   // Re-plan instead of plain rebuild: freed budget steps remaining packs
   // back up toward their start quality and shrinks the atlas. Victims stay
@@ -4270,22 +4308,33 @@ const observedRoots = new WeakSet();
 function retryInject(app, element) {
   const done = () => (booted && featureOK) ? injectRingSelect(app, element) : enhanceSubjectVideoPicker(app, element);
   if (done()) return;
+  let retryTimer = null;
   requestAnimationFrame(() => {
+    if (app?.rendered === false) return;
     if (done()) return;
-    setTimeout(() => done(), 250);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (app?.rendered !== false) done();
+    }, 250);
   });
   try {
     const root = element instanceof HTMLElement ? element : element?.[0] ?? app?.element;
     // One observer per window element, however often it re-renders
     if (!root?.querySelector || observedRoots.has(root)) return;
     observedRoots.add(root);
-    const stop = () => { obs.disconnect(); observedRoots.delete(root); };
+    let stopTimer = null;
+    const stop = () => {
+      if (stopTimer !== null) { clearTimeout(stopTimer); stopTimer = null; }
+      if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
+      obs.disconnect();
+      observedRoots.delete(root);
+    };
     const obs = new MutationObserver(() => {
       const ok = (booted && featureOK) ? injectRingSelect(app, root) : enhanceSubjectVideoPicker(app, root);
       if (ok) stop();
     });
     obs.observe(root, { childList: true, subtree: true });
-    setTimeout(stop, 4000);
+    stopTimer = setTimeout(stop, 4000);
   } catch { /* noop */ }
 }
 

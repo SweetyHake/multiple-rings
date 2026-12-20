@@ -1,5 +1,11 @@
 # Changelog
 
+## 14.5.2
+
+- Cancel pending `requestVideoFrameCallback` when video readiness resolves or times out
+- Clear `loadingSrc` reliably on generation mismatch, teardown, or load error
+- Add unit tests covering video subject lifecycle and frame readiness
+
 ## 14.5.1
 
 - Wait for decoded video frames (`waitForVideoFrameReady`) before swapping token subject textures so animated video subjects never blink blank on load
