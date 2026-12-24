@@ -3716,12 +3716,39 @@ function refreshActorTokens(actor, reason) {
   scheduleEviction(reason);
 }
 
+/** Fast check whether an actor currently carries any ActiveEffect touching ringAppearance. */
+function actorHasAnyRingEffect(actor) {
+  if (!actor) return false;
+  if (actor.effects?.size) {
+    for (const e of actor.effects) {
+      if (effectTouchesRing(e)) return true;
+    }
+  }
+  if (actor.items?.size) {
+    for (const item of actor.items) {
+      if (item?.effects?.size && itemCarriesRingEffect(item)) return true;
+    }
+  }
+  return false;
+}
+
 /** Check every placed token on the scene for an effective-pack change (e.g.
  * when a temporary ActiveEffect expires on combat/time advance). */
 function syncSceneTokenRings(reason) {
   if (!booted || !canvas.scene) return;
+  const isEffectCheck = reason === "effect duration check";
   let changed = false;
   for (const t of canvas.tokens?.placeables ?? []) {
+    if (!ringShown(t) && !lastPackOf.has(t)) continue;
+    if (isEffectCheck) {
+      const doc = tokenDocOf(t);
+      // Skip tokens that have no ring-modifying effects and aren't currently showing an effect override
+      const actor = doc?.isLazyDelta ? doc.baseActor : actorOf(doc);
+      if (!actorHasAnyRingEffect(actor)) {
+        const stored = storedRingValue(doc) || worldConfigId;
+        if (lastPackOf.has(t) && lastPackOf.get(t) === stored) continue;
+      }
+    }
     if (lastPackOf.has(t) && lastPackOf.get(t) === effectivePackOf(t)) continue;
     changed = true;
     scheduleTokenRefresh(t, { force: true });

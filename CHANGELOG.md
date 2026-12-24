@@ -1,5 +1,9 @@
 # Changelog
 
+## 14.5.3
+
+- Optimize `syncSceneTokenRings` during effect duration checks by skipping tokens without ring-modifying ActiveEffects
+
 ## 14.5.2
 
 - Cancel pending `requestVideoFrameCallback` when video readiness resolves or times out
