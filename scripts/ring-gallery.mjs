@@ -379,7 +379,8 @@ function getGalleryAppClass() {
       this._loadedThumbIds.clear();
 
       /* Default option card */
-      const defaultCard = this._buildDefaultCard(loc("MRINGS.WorldDefault"));
+      const defaultEntry = this._ctx.defaultPackId ? (this._entryById.get(this._ctx.defaultPackId) ?? null) : null;
+      const defaultCard = this._buildDefaultCard(loc("MRINGS.WorldDefault"), defaultEntry, loc);
       grid.appendChild(defaultCard);
       this._cardMap.set("", defaultCard);
 
@@ -416,7 +417,7 @@ function getGalleryAppClass() {
       }
     }
 
-    _buildDefaultCard(label) {
+    _buildDefaultCard(label, defaultEntry = null, loc = (k) => game.i18n.localize(k)) {
       const card = document.createElement("div");
       card.className = `mrings-card${this._ctx.selectedId === "" ? " selected" : ""}`;
       card.dataset.ringId = "";
@@ -425,14 +426,34 @@ function getGalleryAppClass() {
       card.setAttribute("aria-pressed", String(this._ctx.selectedId === ""));
 
       const wrap = document.createElement("div");
-      wrap.className = "mrings-card__thumb-wrap is-loaded";
-      wrap.innerHTML = '<i class="fa-solid fa-circle-dot mrings-card__default-icon"></i>';
+      wrap.className = "mrings-card__thumb-wrap";
+      if (defaultEntry) {
+        const skel = document.createElement("div");
+        skel.className = "mrings-card__skeleton";
+        const img = document.createElement("img");
+        img.className = "mrings-card__thumb";
+        img.alt = defaultEntry.label || label;
+        img.decoding = "async";
+        wrap.append(skel, img);
+      } else {
+        wrap.classList.add("is-loaded");
+        wrap.innerHTML = '<i class="fa-solid fa-rotate-left mrings-card__default-icon"></i>';
+      }
 
       const name = document.createElement("div");
       name.className = "mrings-card__name";
       name.textContent = label;
+      if (defaultEntry?.label) name.dataset.tooltipText = defaultEntry.label;
 
-      card.append(wrap, name);
+      card.append(wrap);
+      if (defaultEntry?.hasOverlay) {
+        const flag = document.createElement("span");
+        flag.className = "mrings-card__flag";
+        flag.dataset.tooltipText = loc("MRINGS.Gallery.OverlayBadge");
+        flag.innerHTML = '<i class="fa-solid fa-layer-group"></i>';
+        card.appendChild(flag);
+      }
+      card.appendChild(name);
       return card;
     }
 
@@ -527,7 +548,8 @@ function getGalleryAppClass() {
       // clicking a hovered card has 0ms decode latency.
       grid.addEventListener("pointerover", (ev) => {
         const card = ev.target.closest?.(".mrings-card");
-        const id = card?.dataset?.ringId || "";
+        const rawId = card?.dataset?.ringId;
+        const id = rawId === "" ? (this._ctx.defaultPackId || "") : (rawId || "");
         if (!id) {
           if (this._hoverCardId !== null) {
             this._hoverCardId = null;
@@ -574,13 +596,17 @@ function getGalleryAppClass() {
 
     _setupLazyObserver() {
       this._abort = new AbortController();
+      const resolveCardEntry = (card) => {
+        const id = card.dataset.ringId ?? "";
+        if (id) return { cardKey: id, entry: this._entryById.get(id) ?? null };
+        const defId = this._ctx.defaultPackId;
+        return { cardKey: "", entry: defId ? (this._entryById.get(defId) ?? null) : null };
+      };
       const schedule = (card) => {
-        const id = card.dataset.ringId;
-        if (!id || this._loadedThumbIds.has(id)) return;
-        const entry = this._entryById.get(id);
-        if (!entry) return;
-        this._loadedThumbIds.add(id);
-        this._loadCardThumb(entry, card);
+        const { cardKey, entry } = resolveCardEntry(card);
+        if (!entry || this._loadedThumbIds.has(cardKey)) return;
+        this._loadedThumbIds.add(cardKey);
+        this._loadCardThumb(entry, card, cardKey || "__default__");
       };
 
       if (typeof globalThis.IntersectionObserver === "function") {
@@ -592,17 +618,17 @@ function getGalleryAppClass() {
           }
         }, { root: this._ui.scroll, rootMargin: "160px 0px" });
 
-        for (const [id, card] of this._cardMap) {
-          if (id) this._observer.observe(card);
+        for (const [, card] of this._cardMap) {
+          if (resolveCardEntry(card).entry) this._observer.observe(card);
         }
       } else {
-        for (const [id, card] of this._cardMap) {
-          if (id) schedule(card);
+        for (const [, card] of this._cardMap) {
+          if (resolveCardEntry(card).entry) schedule(card);
         }
       }
     }
 
-    _loadCardThumb(entry, card) {
+    _loadCardThumb(entry, card, queueKey = entry.id) {
       const wrap = card.querySelector(".mrings-card__thumb-wrap");
       const img = card.querySelector(".mrings-card__thumb");
       if (!wrap || !img) return;
@@ -651,7 +677,7 @@ function getGalleryAppClass() {
           }
         }
         // Unbaked packs go through bounded queue (max 2 simultaneous decodes)
-        this._thumbQueue.enqueue(entry.id, async () => {
+        this._thumbQueue.enqueue(queueKey, async () => {
           if (signal?.aborted) return;
           const blob = await generateThumbBlob(entry, null, signal);
           if (signal?.aborted) return;

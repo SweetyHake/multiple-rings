@@ -3321,6 +3321,17 @@ function getGalleryEntries() {
   return entries;
 }
 
+/** Ring pack that takes effect when a token or prototype leaves its own flag on Default (""). */
+function resolveDefaultPackId(doc) {
+  const isPlacedToken = doc?.documentName === "Token" && !doc.isPrototype;
+  if (isPlacedToken) {
+    const protoDoc = actorOf(previewOrigDoc(doc) ?? doc)?.prototypeToken ?? null;
+    const protoId = protoDoc ? getOwnRingId(protoDoc) : null;
+    if (protoId && sheetFrameIds.has(protoId)) return protoId;
+  }
+  return worldConfigId ?? null;
+}
+
 function registerApi() {
   const api = {
     status: printStatus,
@@ -3340,6 +3351,12 @@ function registerApi() {
         if (!("selectedId" in opts) && controlled.length) {
           const vals = new Set(controlled.map(t => normalizeRingValue(t.document?.getFlag?.(MODULE_ID, "ringAppearance")) || ""));
           if (vals.size === 1) nextOpts.selectedId = [...vals][0];
+        }
+        if (!("defaultPackId" in opts)) {
+          const defVals = controlled.length
+            ? new Set(controlled.map(t => resolveDefaultPackId(t.document) || ""))
+            : null;
+          nextOpts.defaultPackId = (defVals && defVals.size === 1 ? [...defVals][0] : null) || worldConfigId || null;
         }
         nextOpts.onSelect = (ringId) => {
           const byScene = new Map();
@@ -4805,6 +4822,7 @@ function injectRingSelect(app, element) {
       openRingGallery({
         ownerApp: app,
         selectedId: select.value,
+        defaultPackId: resolveDefaultPackId(configDocument(app)),
         getEntries: getGalleryEntries,
         drawBakedThumb: drawBakedRingThumb,
         onSelect: (pickedId) => {

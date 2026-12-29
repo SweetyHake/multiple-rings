@@ -4900,6 +4900,8 @@ test("Live QA fixes: unregistered packs do not pollute failedSheets, standalone 
     FLAG_PATH: "flags.multiple-rings.ringAppearance",
     booted: true,
     atlasCtx: null,
+    worldConfigId: "coreSteel",
+    resolveDefaultPackId: () => "coreSteel",
     window: {},
     game: { modules: new Map([["multiple-rings", {}]]) },
     globalThis: {
@@ -4937,6 +4939,30 @@ test("Live QA fixes: unregistered packs do not pollute failedSheets, standalone 
   assert.equal(customPicked, "coreSteel");
   assert.equal(sceneUpdates.length, 1, "explicit onSelect must not mutate controlled tokens");
 
-  // 3. RingGalleryApp._replaceHTML scrolls selected visible card into view
+  // 3. RingGalleryApp._replaceHTML scrolls selected visible card into view and Default card renders actual default ring preview
   assert.match(gallerySrc, /selectedCard\.scrollIntoView\?\.\(\{\s*block:\s*"nearest",\s*inline:\s*"nearest"\s*\}\)/);
+  assert.match(gallerySrc, /const defaultEntry = this\._ctx\.defaultPackId \? \(this\._entryById\.get\(this\._ctx\.defaultPackId\) \?\? null\) : null;/);
+
+  // 4. resolveDefaultPackId prefers valid actor prototype ring for placed TokenDocument, falls back to worldConfigId
+  const resolveDefFn = mainSrc.slice(
+    mainSrc.indexOf("function resolveDefaultPackId("),
+    mainSrc.indexOf("\nfunction registerApi(")
+  );
+  const sbDef = {
+    worldConfigId: "coreSteel",
+    sheetFrameIds: new Map([["coreSteel", new Set()], ["csRingsArmor2x", new Set()]]),
+    previewOrigDoc: () => null,
+    actorOf: (doc) => doc._actor ?? null,
+    getOwnRingId: (doc) => doc?._ownRing ?? null
+  };
+  vm.runInNewContext(
+    `${resolveDefFn}
+    var rProto = resolveDefaultPackId({ documentName: "Token", _actor: { prototypeToken: { _ownRing: "csRingsArmor2x" } } });
+    var rMissingProto = resolveDefaultPackId({ documentName: "Token", _actor: { prototypeToken: { _ownRing: "removedPack" } } });
+    var rPrototypeSheet = resolveDefaultPackId({ documentName: "PrototypeToken", _actor: { prototypeToken: { _ownRing: "csRingsArmor2x" } } });`,
+    sbDef
+  );
+  assert.equal(sbDef.rProto, "csRingsArmor2x");
+  assert.equal(sbDef.rMissingProto, "coreSteel");
+  assert.equal(sbDef.rPrototypeSheet, "coreSteel");
 });
