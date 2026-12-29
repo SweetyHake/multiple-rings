@@ -5028,5 +5028,118 @@ function retryInject(app, element) {
   } catch { /* noop */ }
 }
 
+function enhanceWorldRingSetting(app, element) {
+  try {
+    if (!booted || !featureOK) return false;
+    const root = element instanceof HTMLElement ? element : app?.element ?? null;
+    if (!root?.querySelector) return false;
+    const select = root.querySelector('select[name="core.dynamicTokenRing"]');
+    if (!select) return false;
+    const fields = select.parentElement;
+    if (!fields) return false;
+
+    const existingBtn = fields.querySelector('button[data-mrings-gallery="1"]');
+    if (existingBtn) {
+      existingBtn.disabled = Boolean(select.disabled);
+      if (select.disabled) closeRingGalleryForApp(app);
+      return true;
+    }
+
+    const currentValue = select.value;
+    const existingLabels = new Map();
+    for (const opt of Array.from(select.options)) {
+      if (opt.value && opt.value !== MEGA_ID) existingLabels.set(opt.value, opt.textContent);
+    }
+
+    const entries = getGalleryEntries().filter(e => existingLabels.has(e.id));
+    if (entries.length) {
+      const bySource = new Map();
+      const placed = new Set();
+      for (const e of entries) {
+        let arr = bySource.get(e.source);
+        if (!arr) { arr = []; bySource.set(e.source, arr); }
+        arr.push(e);
+        placed.add(e.id);
+      }
+      select.replaceChildren();
+      const appendOpt = (parent, id, labelText) => {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = labelText;
+        if (id === currentValue) opt.selected = true;
+        parent.appendChild(opt);
+      };
+      for (const sourceLabel of sortPackSources(bySource.keys())) {
+        const group = document.createElement("optgroup");
+        group.label = sourceLabel;
+        for (const e of bySource.get(sourceLabel)) appendOpt(group, e.id, e.label);
+        select.appendChild(group);
+      }
+      for (const [id, labelText] of existingLabels) {
+        if (!placed.has(id)) appendOpt(select, id, labelText);
+      }
+      if (currentValue) select.value = currentValue;
+    }
+
+    const isConfigClosing = () => {
+      const states = globalThis.foundry?.applications?.api?.ApplicationV2?.RENDER_STATES;
+      if (states && Number.isFinite(app?.state)) return app.state < states.RENDERING;
+      return app?.rendered === false;
+    };
+
+    const galleryBtn = document.createElement("button");
+    galleryBtn.type = "button";
+    galleryBtn.className = "fa-solid fa-table-cells-large fa-fw icon";
+    galleryBtn.dataset.mringsGallery = "1";
+    const galleryTip = game.i18n.localize("MRINGS.Gallery.OpenTooltip");
+    galleryBtn.dataset.tooltip = galleryTip;
+    galleryBtn.setAttribute("aria-label", galleryTip);
+    galleryBtn.disabled = Boolean(select.disabled);
+    galleryBtn.addEventListener("click", () => {
+      if (galleryBtn.disabled || select.disabled || isConfigClosing()) return;
+      openRingGallery({
+        ownerApp: app,
+        selectedId: select.value,
+        showDefault: false,
+        getEntries: getGalleryEntries,
+        drawBakedThumb: drawBakedRingThumb,
+        onSelect: (pickedId) => {
+          if (isConfigClosing()) {
+            closeRingGalleryForApp(app);
+            return;
+          }
+          if (!pickedId) return;
+          const liveSelect = select.isConnected
+            ? select
+            : app?.element?.querySelector?.('select[name="core.dynamicTokenRing"]');
+          if (!liveSelect || liveSelect.disabled) return;
+          if (!Array.from(liveSelect.options).some(o => o.value === pickedId)) return;
+          if (liveSelect.value !== pickedId) {
+            liveSelect.value = pickedId;
+            liveSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+      });
+    });
+
+    select.addEventListener("change", () => {
+      syncRingGallerySelection(app, select.value);
+    });
+
+    select.after(galleryBtn);
+    syncRingGallerySelection(app, select.value);
+    return true;
+  } catch (e) {
+    console.warn(`${MODULE_ID} | world ring setting gallery inject failed`, e);
+    return false;
+  }
+}
+
 Hooks.on("renderTokenConfig", retryInject);
 Hooks.on("renderPrototypeTokenConfig", retryInject);
+Hooks.on("renderSettingsConfig", (app, html) => {
+  enhanceWorldRingSetting(app, html);
+});
+Hooks.on("closeSettingsConfig", (app) => {
+  closeRingGalleryForApp(app);
+});

@@ -378,11 +378,13 @@ function getGalleryAppClass() {
       this._cardMap.clear();
       this._loadedThumbIds.clear();
 
-      /* Default option card */
-      const defaultEntry = this._ctx.defaultPackId ? (this._entryById.get(this._ctx.defaultPackId) ?? null) : null;
-      const defaultCard = this._buildDefaultCard(loc("MRINGS.WorldDefault"), defaultEntry, loc);
-      grid.appendChild(defaultCard);
-      this._cardMap.set("", defaultCard);
+      /* Default option card (hidden for world setting picker where a concrete ring is required) */
+      if (this._ctx.showDefault !== false) {
+        const defaultEntry = this._ctx.defaultPackId ? (this._entryById.get(this._ctx.defaultPackId) ?? null) : null;
+        const defaultCard = this._buildDefaultCard(loc("MRINGS.WorldDefault"), defaultEntry, loc);
+        grid.appendChild(defaultCard);
+        this._cardMap.set("", defaultCard);
+      }
 
       /* Ring pack cards */
       for (const entry of this._entries) {
@@ -578,7 +580,7 @@ function getGalleryAppClass() {
         source: this._sourceFilter
       };
       const defaultCard = this._cardMap.get("");
-      const showDefault = !this._sourceFilter && !this._query.trim();
+      const showDefault = Boolean(defaultCard) && !this._sourceFilter && !this._query.trim();
       defaultCard?.classList.toggle("is-hidden", !showDefault);
 
       let visibleCount = showDefault ? 1 : 0;

@@ -404,3 +404,21 @@
   font-size: var(--mrings-font-size-sm);
   line-height: var(--mrings-line-height);
 }
+
+/* ====== кнопка галереи в настройках мира ====== */
+
+#settings-config .form-fields:has(> button[data-mrings-gallery="1"]) {
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+}
+
+#settings-config .form-fields > select[name="core.dynamicTokenRing"] {
+  min-width: 0;
+}
+
+#settings-config .form-fields > button[data-mrings-gallery="1"] {
+  flex: 0 0 var(--input-height, 32px);
+  width: var(--input-height, 32px);
+  min-width: var(--input-height, 32px);
+  padding: 0;
+}

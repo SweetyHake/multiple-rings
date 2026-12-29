@@ -4965,4 +4965,10 @@ test("Live QA fixes: unregistered packs do not pollute failedSheets, standalone 
   assert.equal(sbDef.rProto, "csRingsArmor2x");
   assert.equal(sbDef.rMissingProto, "coreSteel");
   assert.equal(sbDef.rPrototypeSheet, "coreSteel");
+
+  // 5. SettingsConfig core.dynamicTokenRing enhances select with source groups and gallery button (showDefault: false)
+  assert.match(mainSrc, /function enhanceWorldRingSetting\(app, element\)/);
+  assert.match(mainSrc, /Hooks\.on\("renderSettingsConfig"/);
+  assert.match(mainSrc, /Hooks\.on\("closeSettingsConfig"/);
+  assert.match(gallerySrc, /if \(this\._ctx\.showDefault !== false\)/);
 });
