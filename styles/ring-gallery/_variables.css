@@ -1,0 +1,89 @@
+/* ====== дизайн-токены multiple rings ====== */
+
+:root {
+  /* отступы */
+  --mrings-space-xs: 0.25rem;
+  --mrings-space-sm: 0.5rem;
+  --mrings-space-md: 0.75rem;
+  --mrings-space-xl: 1.5rem;
+
+  /* скругления */
+  --mrings-radius-sm: 3px;
+  --mrings-radius-md: 4px;
+
+  /* размеры шрифта */
+  --mrings-font-size-xs: 0.65rem;
+  --mrings-font-size-sm: 0.8rem;
+  --mrings-font-size-xl: 0.95rem;
+
+  /* анимации и типографика */
+  --mrings-transition-fast: 0.15s;
+  --mrings-line-height: 1.45;
+
+  /* цвета тёмной темы */
+  --mrings-bg-primary: rgba(11, 10, 19, 0.92);
+  --mrings-bg-tertiary: #0b0a13;
+  --mrings-bg-context-menu: #1a1a1a;
+  --mrings-color-surface: #302831;
+  --mrings-color-surface-hover: #302c2a;
+  --mrings-color-surface-active: rgba(255, 128, 0, 0.15);
+  --mrings-color-border: #3d3835;
+  --mrings-color-border-soft: #2a2724;
+  --mrings-color-gold: #d0b8a3;
+  --mrings-color-text-emphatic: #d0b8a3;
+  --mrings-color-text-secondary: #9f8475;
+  --mrings-color-text-subtle: #9f8475;
+  --mrings-accent: var(--color-border-highlight, #ff6400);
+  --mrings-skeleton-base: #1b1721;
+
+  /* скроллбар */
+  --mrings-scrollbar-track: #1a1a1a;
+  --mrings-scrollbar-thumb: #4a4540;
+  --mrings-scrollbar-thumb-hover: #5a554f;
+}
+
+/* ====== светлая тема ====== */
+
+[data-theme="light"],
+.theme-light {
+  --mrings-bg-primary: #f5f3f0;
+  --mrings-bg-tertiary: #dedbd6;
+  --mrings-bg-context-menu: #ffffff;
+  --mrings-color-surface: #eae7e3;
+  --mrings-color-surface-hover: #d2cfc9;
+  --mrings-color-surface-active: rgba(255, 128, 0, 0.12);
+  --mrings-color-border: #c5c1ba;
+  --mrings-color-border-soft: #d8d4cd;
+  --mrings-color-gold: #4a4640;
+  --mrings-color-text-emphatic: #1a1816;
+  --mrings-color-text-secondary: #4a4640;
+  --mrings-color-text-subtle: #59544d;
+  --mrings-skeleton-base: #dcd8d2;
+
+  --mrings-scrollbar-track: #e0ddd8;
+  --mrings-scrollbar-thumb: #b0a89d;
+  --mrings-scrollbar-thumb-hover: #9a928a;
+}
+
+/* ====== явный сброс на тёмную тему (тёмное окно внутри светлого body) ====== */
+
+[data-theme="dark"],
+.theme-dark {
+  --mrings-bg-primary: rgba(11, 10, 19, 0.92);
+  --mrings-bg-tertiary: #0b0a13;
+  --mrings-bg-context-menu: #1a1a1a;
+  --mrings-color-surface: #302831;
+  --mrings-color-surface-hover: #302c2a;
+  --mrings-color-surface-active: rgba(255, 128, 0, 0.15);
+  --mrings-color-border: #3d3835;
+  --mrings-color-border-soft: #2a2724;
+  --mrings-color-gold: #d0b8a3;
+  --mrings-color-text-emphatic: #d0b8a3;
+  --mrings-color-text-secondary: #9f8475;
+  --mrings-color-text-subtle: #9f8475;
+  --mrings-skeleton-base: #1b1721;
+
+  --mrings-scrollbar-track: #1a1a1a;
+  --mrings-scrollbar-thumb: #4a4540;
+  --mrings-scrollbar-thumb-hover: #5a554f;
+}

@@ -3,8 +3,16 @@
   "MRINGS.WorldDefault": "Default",
   "MRINGS.CombinedConfigLabel": "Multiple Rings",
   "MRINGS.WarnNoSheets": "No rings found.",
-  "MRINGS.WarnBuildFailed": "Multiple Rings: initialization failed",
+  "MRINGS.WarnBuildFailed": "Multiple Rings: initialization failed.",
   "MRINGS.WarnPatchFailed": "Multiple Rings: Foundry API changed; initialization failed.",
   "MRINGS.AEOverrideNote": "Ring overridden by an active effect",
-  "MRINGS.DAEDescription": "Choose a visual style for the token's dynamic ring."
+  "MRINGS.DAEDescription": "Choose a visual style for the token's dynamic ring.",
+  "MRINGS.GroupOther": "Other",
+  "MRINGS.Gallery.Title": "Ring Gallery",
+  "MRINGS.Gallery.OpenTooltip": "Open Ring Gallery",
+  "MRINGS.Gallery.SearchPlaceholder": "Search rings",
+  "MRINGS.Gallery.ClearSearch": "Clear",
+  "MRINGS.Gallery.AllSources": "All Sources",
+  "MRINGS.Gallery.Empty": "No matching rings found",
+  "MRINGS.Gallery.OverlayBadge": "Top layer"
 }

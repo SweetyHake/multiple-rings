@@ -1,5 +1,13 @@
 # Changelog
 
+## 14.6.0
+
+- Add visual **Ring Gallery** (`ApplicationV2`) with search, source filtering, scaled 128px WebP thumbnails cached in IndexedDB, light/dark themes, multi-window support, auto-scroll to the active ring, and standalone controlled-token application via `MultipleRings.openGallery()`
+- Add lossless IndexedDB cropped frame-strip cache with hover prefetch and retired-atlas blitting for near-instant ring switching without flashing the world default ring
+- Modularize codebase into focused ES modules (`payload-rewrite.mjs`, `subject-video.mjs`, `ring-cache.mjs`, `ring-gallery.mjs`) and simplify atlas packing and cleanup
+- Harden Active Effects / DAE resolution, Foundry v14 `ClientDatabaseBackend` payload rewriting, overlay atlas retry/eviction, preview clone sync, and unregistered pack handling
+- Expand unit test coverage (54 tests) and refresh `README.md` with updated screenshots
+
 ## 14.5.3
 
 - Optimize `syncSceneTokenRings` during effect duration checks by skipping tokens without ring-modifying ActiveEffects

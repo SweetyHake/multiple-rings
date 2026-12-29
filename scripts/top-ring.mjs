@@ -42,9 +42,9 @@ export const TOP_LAYER_EFFECT = 0x40;
 /** Fragment injections: [anchor regex, replacement builder]. Every anchor
  * must match exactly once or the top layer stays off. */
 const FRAG_INJECTIONS = [
-  // Extra sampler, declared next to core's ring sampler
+  // Extra sampler + Y-scale uniform for compact shadow atlas height, declared next to core's ring sampler
   [/uniform\s+sampler2D\s+tokenRingTexture\s*;/,
-    m => `${m}\n    uniform sampler2D mrTopTexture;`],
+    m => `${m}\n    uniform sampler2D mrTopTexture;\n    uniform float mrTopScaleY;`],
   // Module state bit, declared next to core's last state constant
   [/const\s+uint\s+STATE_COLOR_OVER_SUBJECT\s*=\s*0x20U\s*;/,
     m => `${m}\n    const uint STATE_TOP_LAYER = ${`0x${TOP_LAYER_EFFECT.toString(16)}`}U;`],
@@ -54,14 +54,16 @@ const FRAG_INJECTIONS = [
   [/result\s*=\s*(?:blendedResult|[A-Za-z_]\w*\s*\(\s*blendedResult\b[^;]*\))\s*\*\s*vColor\.a\s*;/,
     m => `
     // Top layer: ring-sheet frame drawn ABOVE the ring, all its effects, and
-    // the subject. The shadow atlas stores overlay frames at the same rects as
-    // the combined atlas, so the ring's own UVs address it. Dynamic ring colors
-    // and effects (vRingColor, vBackgroundColor, flashColor, pulse, gradient,
-    // wave, colorOverSubject) never touch the overlay; PIXI mesh tint (vColor)
-    // and worldAlpha (vColor.a) apply to it identically to the token subject.
+    // the subject. The shadow atlas stores overlay frames at the same pixel
+    // coords as the combined atlas (packed into the top rows), so ring UVs
+    // scaled along Y by mrTopScaleY (atlasH / topAtlasH) address it with zero
+    // extra vertex attributes. Dynamic ring colors and effects never touch the
+    // overlay; PIXI mesh tint (vColor) and worldAlpha (vColor.a) apply normally.
     if ( hasState(STATE_TOP_LAYER) ) {
-      vec4 mrTop = texture(mrTopTexture, vRingTextureCoord);
-      vec4 mrTopPremul = vec4(unpremultiplySafe(mrTop), 1.0) * (mrTop.a * rectangularMask);
+      vec2 mrTopUv = vec2(vRingTextureCoord.x, vRingTextureCoord.y * mrTopScaleY);
+      vec4 mrTop = texture(mrTopTexture, clamp(mrTopUv, 0.0, 1.0));
+      float mrInBounds = step(0.0, mrTopUv.y) * step(mrTopUv.y, 1.0);
+      vec4 mrTopPremul = vec4(unpremultiplySafe(mrTop), 1.0) * (mrTop.a * rectangularMask * mrInBounds);
       vec4 mrTopTinted = (vColor.a > 0.0) ? (mrTopPremul * (vColor / vColor.a)) : vec4(0.0);
       blendedResult = blend(mrTopTinted, blendedResult);
     }
@@ -114,6 +116,7 @@ export function buildTopLayerClasses() {
   // class private/static access is off-limits inside them — the state lives
   // in this closure instead and is swapped by setTopAtlas() at atlas commits.
   let topAtlas = null;
+  let topScaleY = 1.0;
   let emptyTexture = null;
   const bindTarget = () => {
     if (topAtlas && !topAtlas.destroyed && topAtlas.valid !== false) return topAtlas;
@@ -138,7 +141,8 @@ export function buildTopLayerClasses() {
     static batchDefaultUniforms(maxTex) {
       return {
         ...super.batchDefaultUniforms(maxTex),
-        mrTopTexture: maxTex + NativeShader.reservedTextureUnits
+        mrTopTexture: maxTex + NativeShader.reservedTextureUnits,
+        mrTopScaleY: 1.0
       };
     }
 
@@ -178,11 +182,13 @@ export function buildTopLayerClasses() {
       }
     }
 
-    /** @override — bind the shadow atlas right after core binds the ring one */
+    /** @override — bind the shadow atlas and its Y scale right after core binds the ring one */
     static _preRenderBatch(batchRenderer) {
       super._preRenderBatch(batchRenderer);
       const unit = batchRenderer.uniforms?.mrTopTexture ?? batchRenderer._shader?.uniforms?.mrTopTexture;
       if ( unit !== undefined ) batchRenderer.renderer.texture.bind(bindTarget(), unit);
+      if ( batchRenderer.uniforms ) batchRenderer.uniforms.mrTopScaleY = topScaleY;
+      if ( batchRenderer._shader?.uniforms ) batchRenderer._shader.uniforms.mrTopScaleY = topScaleY;
     }
 
     /* The vertex body is inherited unchanged: the overlay reuses the ring's
@@ -216,7 +222,13 @@ export function buildTopLayerClasses() {
   // registration.
   TopRingSamplerShader.ensurePlugin();
 
-  return {TopRingSamplerShader, setTopAtlas: t => { topAtlas = t ?? null; }};
+  return {
+    TopRingSamplerShader,
+    setTopAtlas: (t, scaleY = 1) => {
+      topAtlas = t ?? null;
+      topScaleY = (Number.isFinite(scaleY) && scaleY > 0) ? scaleY : 1;
+    }
+  };
 }
 
 /** 1×1 transparent canvas backing the shader's fallback bind target. */

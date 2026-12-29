@@ -3,8 +3,16 @@
   "MRINGS.WorldDefault": "По умолчанию",
   "MRINGS.CombinedConfigLabel": "Multiple Rings",
   "MRINGS.WarnNoSheets": "Кольца не найдены.",
-  "MRINGS.WarnBuildFailed": "Multiple Rings: Ошибка инициализации",
+  "MRINGS.WarnBuildFailed": "Multiple Rings: ошибка инициализации.",
   "MRINGS.WarnPatchFailed": "Multiple Rings: API Foundry изменилось; ошибка инициализации.",
   "MRINGS.AEOverrideNote": "Кольцо переопределено активным эффектом",
-  "MRINGS.DAEDescription": "Выберите визуальный стиль динамического кольца токена."
+  "MRINGS.DAEDescription": "Выберите визуальный стиль динамического кольца токена.",
+  "MRINGS.GroupOther": "Прочее",
+  "MRINGS.Gallery.Title": "Галерея колец",
+  "MRINGS.Gallery.OpenTooltip": "Открыть галерею колец",
+  "MRINGS.Gallery.SearchPlaceholder": "Поиск кольца",
+  "MRINGS.Gallery.ClearSearch": "Очистить",
+  "MRINGS.Gallery.AllSources": "Все источники",
+  "MRINGS.Gallery.Empty": "Подходящие кольца не найдены",
+  "MRINGS.Gallery.OverlayBadge": "Верхний слой"
 }

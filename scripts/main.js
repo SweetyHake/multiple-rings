@@ -1,10 +1,52 @@
 import {buildTopLayerClasses, TOP_LAYER_EFFECT} from "./top-ring.mjs";
+import {
+  openRingGallery,
+  syncRingGallerySelection,
+  closeRingGalleryForApp,
+  computeThumbDrawBox,
+  sortPackSources
+} from "./ring-gallery.mjs";
+import {buildVariantCacheKey, cacheVariantStripFromSources, takeCachedVariantStrip} from "./ring-cache.mjs";
+import {
+  MODULE_ID,
+  FLAG_PATH,
+  SUBJECT_VIDEO_FLAG_PATH,
+  TOKEN_FLAG_PATH,
+  TOKEN_SUBJECT_VIDEO_FLAG_PATH,
+  actorOf,
+  previewOrigDoc,
+  containerHasMatchingEffect,
+  effectChanges,
+  resolveEffectOverride,
+  normalizeRingValue,
+  isForcedDeletion,
+  isForcedReplacement,
+  unwrapOperatorValue,
+  diffTouchesModuleFlag,
+  hasStoredModuleFlag,
+  hasVideoExtension,
+  findPayloadPath,
+  extractSceneTokensUpdate,
+  rewriteSubjectVideoInPayload,
+  rewriteEmptyRingAppearanceInPayload,
+  preloadCompendiumUpdateDocs,
+  rewriteSubjectVideoOperation
+} from "./payload-rewrite.mjs";
+import {
+  textureUsable,
+  getOwnSubjectVideo,
+  getEffectiveSubjectVideo,
+  hasSubjectVideoState,
+  destroySubjectVideo,
+  destroyAllSubjectVideos,
+  preloadSceneSubjectVideos,
+  applySubjectVideo,
+  applyDerivedSubjectVideo,
+  syncSubjectVideoOnTokenUpdate,
+  enhanceSubjectVideoPicker
+} from "./subject-video.mjs";
 
-const MODULE_ID = "multiple-rings";
 const RING_SELECT_ID = "multiple-rings-appearance-select";
-const FLAG_PATH = `flags.${MODULE_ID}.ringAppearance`;
-const SUBJECT_VIDEO_FLAG_PATH = `flags.${MODULE_ID}.subjectVideo`;
-const TOKEN_FLAG_PATH = `token.${FLAG_PATH}`;
 const MEGA_ID = "mringsCombinedRings";
 const MEGA_SHEET_KEY = "multiple-rings-combined.json";
 
@@ -32,13 +74,12 @@ const SLOT_PAD = 4;
 const CANVAS_MAX_SIDE = 16384;
 // Spare rows reserved on every (re)plan so the next worn pack or size
 // variant can usually be appended instead of forcing a full rebuild.
-const ATLAS_HEADROOM_MIN = 128;
+// 520px guarantees at least one full 512px (+4px gutter) row of free space.
+const ATLAS_HEADROOM_MIN = 520;
 const ATLAS_HEADROOM_MAX = 1024;
 const ATLAS_HEADROOM_RATIO = 0.25;
 // A pack that failed (load error, no room) is retried on demand after this.
 const FAILED_RETRY_MS = 60_000;
-// Default AE priority of an "override" change (CONST mode 5 × 10).
-const DEFAULT_OVERRIDE_PRIORITY = 50;
 
 /* ------------------------------------------------------------------ */
 /* State                                                              */
@@ -67,20 +108,23 @@ const ringRegistryByPack = new Map(); // cfgId -> ringRegistry entries sorted by
 const sheetFrameIds = new Map();   // cfgId -> Set<prefixed keys>
 const sheetScale = new Map();      // cfgId -> visual ring scale (sheet config.scale)
 const sheetSources = new Map();    // cfgId -> { imgPath, rects, frameByVariant, config, ... }
-const materialized = new Map();    // cfgId -> PIXI.Texture (source image, kept while baked)
+const materialized = new Set();    // cfgIds currently baked into the active atlas (source textures are released after baking)
 const stagedTextures = new Map();  // cfgId -> PIXI.Texture (loaded by pendingSheets, ready for rebuildAtlas)
 const failedSheets = new Map();    // cfgId -> failure timestamp
 const pendingSheets = new Map();   // cfgId -> Promise<boolean|"deferred">
 const variantJobs = new Map();     // cfgId -> Promise (variant top-up bakes)
+const overlayRetryJobs = new Map(); // cfgId -> Promise (standalone overlay retry bakes)
 const sheetSlots = new Map();      // cfgId -> [{key,x,y,w,h}]
 const bakedVariantsCache = new Map(); // cfgId -> Set<baseKey> (invalidated on sheetSlots writes)
 const lastUsed = new Map();        // cfgId -> Date.now()
 const topImageCache = new Map();   // overlay file url -> Promise<PIXI.Texture|null>
 const resolvedTopImages = new Map(); // overlay file url -> PIXI.Texture (after load)
+const failedTopImages = new Map(); // overlay file url -> failure timestamp (TTL = FAILED_RETRY_MS)
+const inFlightUnloads = new Map(); // texture path -> Promise of PIXI.Assets.unload()
+const pendingRetiredDestroy = new Set(); // retired generations deferred past canvas.loading
 const lastPackOf = new WeakMap();  // Token -> pack id it asked for at its last draw
-const subjectVideoState = new WeakMap(); // Token -> { src, loadingSrc, texture, owned, generation }
-const activeSubjectVideoTokens = new Set(); // live Tokens holding an owned subject video texture
-const autoplayBlockedVideos = new WeakSet(); // <video> elements whose direct muted play() was rejected while locked
+const lastRenderedPackOf = new WeakMap(); // Token -> last pack id actually rendered
+const lastRenderedPackByDoc = new Map();  // doc key -> last pack id actually rendered (bridges Token <-> config preview)
 
 // Atlas packing state
 let atlasCanvas = null;
@@ -94,6 +138,7 @@ let atlasSheet = null;
 let topAtlasCanvas = null;
 let topAtlasCtx = null;
 let topAtlasBaseTexture = null;
+let topAtlasH = 0;
 let currentPlanNeedTop = false;        // whether the current plan wanted a shadow atlas
 let atlasW = 2048;
 let atlasH = 1024;
@@ -107,6 +152,9 @@ const appliedScaleCaps = new Map(); // cfgId -> density cap baked into the curre
 // renderer state; commitAtlas() installs everything in one synchronous tick
 const deferredFrameTextures = new Map(); // frame key -> Texture (new atlas)
 const pendingSlots = new Map();          // cfgId -> slots (new atlas)
+const bakedTopVariants = new Set();      // variant keys whose overlay is currently in topAtlasCanvas
+const pendingTopVariants = new Set();    // variant keys baked into the uncommitted topAtlasCanvas
+const stagedStrips = new Map();          // cfgId -> { stripsByVariant, closeAll } awaiting rebuild
 let retiredAtlas = null;                 // previous { baseTexture, top }, destroyed after commit
 let pendingGenerationSwap = false;       // new sheet / shadow atlas wait for commitAtlas
 let pendingScaleReport = null;           // { assign, startById } flushed only on commit
@@ -118,8 +166,6 @@ function isMegaConfigActive() {
 
 // Active context used by the wrapped getRingDataBySize / configureSize
 const moduleContext = { allowed: null, renderPack: null };
-function currentAllowed() { return moduleContext.allowed; }
-function setAllowed(v) { moduleContext.allowed = v; }
 
 /* ------------------------------------------------------------------ */
 /* Settings & registration                                            */
@@ -185,15 +231,7 @@ function nextStepBelow(s) {
 
 /** Scale a given pack bakes at. */
 function packScale(cfgId) {
-  return scaleAssignments.get(cfgId) ?? packStartScale(cfgId);
-}
-
-/** Scale a pack starts at before the budget degrades it: purely the density
- * cap, applied exactly (no ladder step — caps like 25%/75% would only lose
- * quality to quantization). There is no quality to preserve in texels the
- * renderer can never sample. */
-function packStartScale(cfgId, rects) {
-  return packScaleCap(cfgId, rects);
+  return scaleAssignments.get(cfgId) ?? packScaleCap(cfgId);
 }
 
 /** Slot size for a source frame after applying a bake scale. */
@@ -208,19 +246,6 @@ function scaledFrameSize(fr, scale) {
 /* Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-/** Changes array of an ActiveEffect (v14: system.changes; v13: changes). */
-function effectChanges(effect) {
-  const changes = effect?.system?.changes ?? effect?.changes;
-  return Array.isArray(changes) ? changes : [];
-}
-
-/** Whether an ActiveEffect currently applies (not disabled nor suppressed). */
-function effectIsActive(effect) {
-  if (!effect) return false;
-  if (typeof effect.active === "boolean") return effect.active;
-  return !effect.disabled && !effect.isSuppressed && !effect.suppressed;
-}
-
 /** Whether an ActiveEffect change key targets the ring flag (directly or via v14's `token.` prefix). */
 function isRingEffectKey(key) {
   return key === FLAG_PATH || key === TOKEN_FLAG_PATH;
@@ -230,10 +255,12 @@ function effectTouchesRing(effect) {
   return effectChanges(effect).some(c => isRingEffectKey(c?.key));
 }
 
-/** Ring values are pack ids; anything else (null, migrated non-strings) is coerced. */
-function normalizeRingValue(v) {
-  if (v === null || v === undefined) return "";
-  return String(v).trim();
+function isSubjectVideoEffectKey(key) {
+  return key === SUBJECT_VIDEO_FLAG_PATH || key === TOKEN_SUBJECT_VIDEO_FLAG_PATH;
+}
+
+function effectTouchesSubjectVideo(effect) {
+  return effectChanges(effect).some(c => isSubjectVideoEffectKey(c?.key));
 }
 
 /**
@@ -245,44 +272,7 @@ function normalizeRingValue(v) {
  *   undefined when no effect overrides the ring
  */
 function effectRingOverride(actor) {
-  try {
-    if (!actor) return undefined;
-    const fx = actor.appliedEffects ?? actor.effects;
-    if (!fx) return undefined;
-    let out;
-    let bestPriority = -Infinity;
-    for (const effect of fx) {
-      if (!effectIsActive(effect)) continue;
-      for (const change of effectChanges(effect)) {
-        if (!isRingEffectKey(change?.key)) continue;
-        const raw = change.priority;
-        let priority = (raw === null || raw === undefined || raw === "") ? DEFAULT_OVERRIDE_PRIORITY : Number(raw);
-        if (!Number.isFinite(priority)) priority = DEFAULT_OVERRIDE_PRIORITY;
-        if (priority >= bestPriority) {
-          bestPriority = priority;
-          out = normalizeRingValue(change.value);
-        }
-      }
-    }
-    return out;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Actor behind a token/prototype document (or the actor itself), avoiding lazy ActorDelta materialization on unlinked tokens. */
-function actorOf(doc) {
-  if (!doc) return null;
-  if (doc.documentName === "Actor") return doc;
-  if (doc.documentName === "Token" && !doc.actorLink && doc.isLazyDelta) {
-    const deltaSrc = doc._source?.delta;
-    const hasDeltaFx = (deltaSrc?.effects?.length > 0) || (deltaSrc?.items?.length > 0);
-    if (!hasDeltaFx) return doc.baseActor ?? (doc.actorId ? game.actors?.get(doc.actorId) : null) ?? null;
-  }
-  return doc.actor
-    ?? (doc.parent?.documentName === "Actor" ? doc.parent : null)
-    ?? (doc.actorId ? game.actors?.get(doc.actorId) : null)
-    ?? null;
+  return resolveEffectOverride(actor, isRingEffectKey);
 }
 
 /**
@@ -302,651 +292,6 @@ function getOwnRingId(doc) {
 }
 
 /**
- * Own video subject path stored directly on `doc._source` (`.webm` / `.mp4` / etc.).
- * Reads `_source` first (matching `getOwnRingId`) so config forms never persist
- * an ActiveEffect-injected flag into the document's own stored flags.
- */
-function getOwnSubjectVideo(doc) {
-  if (!doc) return "";
-  const src = doc._source ?? doc;
-  const raw = foundry.utils.getProperty(src, SUBJECT_VIDEO_FLAG_PATH);
-  return typeof raw === "string" ? raw.trim() : "";
-}
-
-/** Effective video subject path for rendering / derived data (includes AE overrides). */
-function getEffectiveSubjectVideo(doc) {
-  if (!doc) return "";
-  const raw = foundry.utils.getProperty(doc, SUBJECT_VIDEO_FLAG_PATH)
-    ?? foundry.utils.getProperty(doc._source, SUBJECT_VIDEO_FLAG_PATH);
-  return typeof raw === "string" ? raw.trim() : "";
-}
-
-function hasStoredSubjectVideoFlag(doc) {
-  if (!doc) return false;
-  const src = doc._source ?? doc;
-  const mod = src?.flags?.[MODULE_ID];
-  return !!mod && typeof mod === "object" && Object.prototype.hasOwnProperty.call(mod, "subjectVideo");
-}
-
-function hasVideoExtension(path) {
-  if (!path || typeof path !== "string") return false;
-  const clean = path.split(/[?#]/)[0].toLowerCase();
-  const ext = clean.includes(".") ? clean.slice(clean.lastIndexOf(".") + 1) : "";
-  const exts = globalThis.CONST?.VIDEO_FILE_EXTENSIONS;
-  if (exts && typeof exts === "object") return ext in exts;
-  return ext === "webm" || ext === "mp4" || ext === "m4v" || ext === "ogv";
-}
-
-function isPlainPayloadObj(v) {
-  return !!v && typeof v === "object" && !Array.isArray(v);
-}
-
-/**
- * Locate a property path in a create/update payload across flat, nested, and
- * semi-flat shapes (e.g. `{ prototypeToken: { "ring.subject.texture": ... } }`
- * or `{ ring: { "subject.texture": ... } }`).
- */
-function findPayloadPath(obj, segments) {
-  if (!isPlainPayloadObj(obj) || !segments.length) return null;
-  for (const key of Object.keys(obj)) {
-    const parts = key.split(".");
-    if (parts.length > segments.length) continue;
-    let match = true;
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i] !== segments[i]) { match = false; break; }
-    }
-    if (!match) continue;
-    if (parts.length === segments.length) {
-      return { container: obj, key, value: obj[key] };
-    }
-    const found = findPayloadPath(obj[key], segments.slice(parts.length));
-    if (found) return found;
-  }
-  return null;
-}
-
-function hasPayloadSubjectVideoControl(obj, prefixSegs) {
-  return Boolean(
-    findPayloadPath(obj, [...prefixSegs, "flags", MODULE_ID, "subjectVideo"])
-    || findPayloadPath(obj, [...prefixSegs, "flags", MODULE_ID, "-=subjectVideo"])
-    || findPayloadPath(obj, [...prefixSegs, "flags", `-=${MODULE_ID}`])
-    || findPayloadPath(obj, [...prefixSegs, "flags", `==${MODULE_ID}`])
-    || findPayloadPath(obj, [...prefixSegs, "-=flags"])
-    || findPayloadPath(obj, [...prefixSegs, "==flags"])
-  );
-}
-
-function writePayloadSubjectVideoFlag(obj, prefixSegs, flagKey, value, preferFlat) {
-  // Remove opposite key (`-=subjectVideo` vs `subjectVideo`) if present so mergeObject
-  // never sees both a set and a delete for the same flag in a single payload.
-  const oppKey = flagKey.startsWith("-=") ? flagKey.slice(2) : `-=${flagKey}`;
-  const oppFound = findPayloadPath(obj, [...prefixSegs, "flags", MODULE_ID, oppKey]);
-  if (oppFound) delete oppFound.container[oppFound.key];
-
-  // Update in-place if the target key already exists anywhere in the payload.
-  const existing = findPayloadPath(obj, [...prefixSegs, "flags", MODULE_ID, flagKey]);
-  if (existing) {
-    existing.container[existing.key] = value;
-    return;
-  }
-
-  let target = obj;
-  let relPrefix = prefixSegs;
-  if (prefixSegs.length === 1) {
-    const topFlatFlagsPrefix = `${prefixSegs[0]}.flags.`;
-    const hasTopFlatFlags = Object.keys(obj).some(k => k.startsWith(topFlatFlagsPrefix));
-    if (!hasTopFlatFlags && isPlainPayloadObj(obj[prefixSegs[0]])) {
-      target = obj[prefixSegs[0]];
-      relPrefix = [];
-    }
-  }
-
-  const relPath = [...relPrefix, "flags", MODULE_ID, flagKey].join(".");
-  const flatFlagsPrefix = [...relPrefix, "flags"].join(".") + ".";
-  const hasFlatFlags = Object.keys(target).some(k => k.startsWith(flatFlagsPrefix));
-  const hasNestedFlags = !relPrefix.length && isPlainPayloadObj(target.flags);
-
-  if (hasFlatFlags && !hasNestedFlags) {
-    // Never create a nested `flags` object alongside flat `flags.*` keys, because
-    // foundry.utils.expandObject overwrites earlier flat keys with the nested object.
-    target[relPath] = value;
-  } else if (hasNestedFlags) {
-    const modFlatPrefix = `${MODULE_ID}.`;
-    const hasFlatMod = Object.keys(target.flags).some(k => k.startsWith(modFlatPrefix));
-    if (hasFlatMod && !isPlainPayloadObj(target.flags[MODULE_ID])) {
-      target.flags[`${MODULE_ID}.${flagKey}`] = value;
-    } else {
-      foundry.utils.setProperty(target, relPath, value);
-    }
-  } else if (preferFlat) {
-    target[relPath] = value;
-  } else {
-    foundry.utils.setProperty(target, relPath, value);
-  }
-}
-
-/**
- * Intercept `ring.subject.texture` in Token/Actor/Scene create & update payloads
- * BEFORE core's DataModel validation runs:
- *  - Video path (.webm/.mp4/...) -> routed to `flags.multiple-rings.subjectVideo`
- *    and `ring.subject.texture` nulled so server IMAGE-only validation passes.
- *  - Static image or empty/null -> removes `flags.multiple-rings.subjectVideo`
- *    (`-=subjectVideo: null`) ONLY when the target document actually had it stored,
- *    avoiding DB pollution on ordinary tokens and avoiding conflicts with `-=multiple-rings`.
- */
-function rewriteSubjectVideoInPayload(obj, { prefix = "", doc = null, isCreate = false } = {}) {
-  if (!isPlainPayloadObj(obj)) return;
-  const prefixSegs = prefix ? prefix.replace(/\.$/, "").split(".") : [];
-  const found = findPayloadPath(obj, [...prefixSegs, "ring", "subject", "texture"]);
-  if (!found) return;
-
-  const rawVal = found.value;
-  const preferFlat = found.key.includes(".");
-
-  if (typeof rawVal === "string" && hasVideoExtension(rawVal)) {
-    found.container[found.key] = null;
-    if (!findPayloadPath(obj, [...prefixSegs, "flags", `-=${MODULE_ID}`])
-      && !findPayloadPath(obj, [...prefixSegs, "flags", `==${MODULE_ID}`])
-      && !findPayloadPath(obj, [...prefixSegs, "-=flags"])
-      && !findPayloadPath(obj, [...prefixSegs, "==flags"])) {
-      writePayloadSubjectVideoFlag(obj, prefixSegs, "subjectVideo", rawVal.trim(), preferFlat);
-    }
-  } else if (!isCreate && !hasPayloadSubjectVideoControl(obj, prefixSegs)) {
-    if (hasStoredSubjectVideoFlag(doc)) {
-      writePayloadSubjectVideoFlag(obj, prefixSegs, "-=subjectVideo", null, preferFlat);
-    }
-  }
-}
-
-function rewriteSubjectVideoOperation(documentClass, operation, key) {
-  const docName = documentClass?.documentName;
-  const list = operation?.[key];
-  if (!Array.isArray(list)) return;
-  const isCreate = key === "data";
-  if (docName === "Token") {
-    for (const entry of list) {
-      const doc = (!isCreate && entry?._id) ? (operation?.parent?.tokens?.get?.(entry._id) ?? null) : null;
-      rewriteSubjectVideoInPayload(entry, { doc, isCreate });
-    }
-  } else if (docName === "Actor") {
-    for (const entry of list) {
-      const actor = (!isCreate && entry?._id)
-        ? (operation?.parent?.actors?.get?.(entry._id) ?? game.actors?.get?.(entry._id) ?? null)
-        : null;
-      rewriteSubjectVideoInPayload(entry, { prefix: "prototypeToken", doc: actor?.prototypeToken ?? null, isCreate });
-    }
-  } else if (docName === "Scene") {
-    for (const sceneEntry of list) {
-      if (!Array.isArray(sceneEntry?.tokens)) continue;
-      const existingScene = (!isCreate && sceneEntry?._id) ? (game.scenes?.get?.(sceneEntry._id) ?? null) : null;
-      for (const tok of sceneEntry.tokens) {
-        const doc = (!isCreate && tok?._id) ? (existingScene?.tokens?.get?.(tok._id) ?? null) : null;
-        rewriteSubjectVideoInPayload(tok, { doc, isCreate: isCreate || !doc });
-      }
-    }
-  }
-}
-
-function prunePendingVideo(vid) {
-  if (!vid || !game.video?.pending) return;
-  try {
-    for (const entry of [...game.video.pending]) {
-      if (Array.isArray(entry) ? entry[0] === vid : entry === vid) {
-        game.video.pending.delete(entry);
-      }
-    }
-  } catch { /* noop */ }
-}
-
-function releaseVideoTexture(texture) {
-  if (!texture) return;
-  let vid = null;
-  try {
-    const rawSource = texture.baseTexture?.resource?.source;
-    vid = game.video?.getVideoSource?.(texture)
-      ?? (rawSource?.tagName === "VIDEO" ? rawSource : null);
-  } catch { /* noop */ }
-  if (vid) {
-    prunePendingVideo(vid);
-    autoplayBlockedVideos.delete(vid);
-  }
-  try {
-    texture.baseTexture?.destroy?.();
-  } catch { /* noop */ }
-  if (vid) {
-    try { game.video?.stop?.(vid); } catch { /* noop */ }
-    try {
-      vid.pause();
-      vid.removeAttribute("src");
-      for (const s of [...(vid.querySelectorAll?.("source") ?? [])]) s.remove();
-      vid.load();
-    } catch { /* noop */ }
-  }
-}
-
-/** Find any live preview clone currently borrowing `texture` (owned: false). */
-function findPreviewBorrower(texture, excludeToken) {
-  if (!texture) return null;
-  const lists = [
-    canvas.tokens?._configPreview?.children,
-    canvas.tokens?.preview?.children
-  ];
-  for (const list of lists) {
-    if (!list) continue;
-    for (const c of list) {
-      if (!c || c === excludeToken || c.destroyed) continue;
-      const cst = subjectVideoState.get(c);
-      if (cst && cst.texture === texture) return c;
-    }
-  }
-  return null;
-}
-
-function destroySubjectVideo(token) {
-  if (!token) return;
-  activeSubjectVideoTokens.delete(token);
-  const st = subjectVideoState.get(token);
-  if (!st) return;
-  st.generation = (st.generation ?? 0) + 1;
-  st.loadingSrc = null;
-  if (st.owned && st.texture) {
-    // If an open preview clone is borrowing this texture, transfer ownership to
-    // the clone so closing/updating the original token never leaves the preview
-    // pointing at a destroyed BaseTexture.
-    const borrower = findPreviewBorrower(st.texture, token);
-    if (borrower) {
-      const bst = subjectVideoState.get(borrower);
-      if (bst) {
-        bst.owned = true;
-        activeSubjectVideoTokens.add(borrower);
-      }
-    } else {
-      releaseVideoTexture(st.texture);
-    }
-  }
-  st.src = null;
-  st.texture = null;
-  st.owned = false;
-}
-
-function destroyAllSubjectVideos() {
-  for (const token of [...activeSubjectVideoTokens]) {
-    destroySubjectVideo(token);
-  }
-  activeSubjectVideoTokens.clear();
-}
-
-function preloadSceneSubjectVideos() {
-  const loadFn = foundry.canvas?.loadTexture ?? globalThis.loadTexture;
-  if (typeof loadFn !== "function") return;
-  const isGM = Boolean(game.user?.isGM);
-  const level = canvas.level;
-  const seen = new Set();
-  for (const doc of canvas.scene?.tokens ?? []) {
-    if (!doc?.ring?.enabled) continue;
-    if (level && doc.includedInLevel?.(level) === false) continue;
-    if (doc.hidden && !isGM) continue;
-    const p = getEffectiveSubjectVideo(doc);
-    if (p && hasVideoExtension(p) && !seen.has(p)) {
-      seen.add(p);
-      Promise.resolve(loadFn(p)).catch(() => { /* handled on token draw */ });
-    }
-  }
-}
-
-function syncRingAfterVideoTexture(ring, token, mesh) {
-  if (!ring || !token || token.destroyed || !mesh || mesh.destroyed) return;
-  try {
-    if (typeof token._refreshMeshSizeAndScale === "function") {
-      token._refreshMeshSizeAndScale();
-    } else {
-      ring.configureSize({ fit: token.document?.texture?.fit ?? "contain" });
-    }
-    ring.configureVisuals();
-  } catch { /* noop */ }
-}
-
-function hasPendingVideo(vid) {
-  if (!vid || !game.video?.pending) return false;
-  for (const entry of game.video.pending) {
-    if ((Array.isArray(entry) ? entry[0] : entry) === vid) return true;
-  }
-  return false;
-}
-
-function waitForVideoFrameReady(texture, timeoutMs = 500) {
-  const vid = game.video?.getVideoSource?.(texture);
-  if (!vid) return Promise.resolve();
-  if (vid.readyState >= 2 && !vid.seeking) return Promise.resolve();
-  return new Promise((resolve) => {
-    let settled = false;
-    let rvfcId = null;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (rvfcId !== null && typeof vid.cancelVideoFrameCallback === "function") {
-        try { vid.cancelVideoFrameCallback(rvfcId); } catch { /* noop */ }
-      }
-      vid.removeEventListener("seeked", onReady);
-      vid.removeEventListener("loadeddata", onReady);
-      vid.removeEventListener("canplay", onReady);
-      vid.removeEventListener("error", done);
-      resolve();
-    };
-    const onReady = () => {
-      if (vid.readyState >= 2 && !vid.seeking) done();
-    };
-    const timer = setTimeout(done, timeoutMs);
-    vid.addEventListener("seeked", onReady);
-    vid.addEventListener("loadeddata", onReady);
-    vid.addEventListener("canplay", onReady);
-    vid.addEventListener("error", done, { once: true });
-    if (typeof vid.requestVideoFrameCallback === "function") {
-      rvfcId = vid.requestVideoFrameCallback(() => {
-        rvfcId = null;
-        if (!settled && vid.readyState >= 2 && !vid.seeking) done();
-      });
-    }
-  });
-}
-
-function ensureVideoPlaying(token, texture, { randomize = true } = {}) {
-  try {
-    const vid = game.video?.getVideoSource?.(texture);
-    if (!vid) return;
-    vid.muted = true;
-    vid.loop = true;
-    if (!game.video?.locked) autoplayBlockedVideos.delete(vid);
-    if (vid.paused) {
-      if (game.video?.locked && autoplayBlockedVideos.has(vid) && hasPendingVideo(vid)) return;
-      const shouldRandomize = randomize && token?.document?.getFlag?.("core", "randomizeVideo") !== false;
-      const didRandomize = shouldRandomize && Number.isFinite(vid.duration) && vid.duration > 0 && vid.currentTime === 0;
-      const offset = didRandomize ? Math.random() * vid.duration : vid.currentTime;
-      if (didRandomize) {
-        vid.currentTime = Math.min(Math.max(offset, 0), vid.duration);
-      }
-      // Chrome/Electron allow muted autoplay before the first user gesture
-      // (`game.video.locked === true`), so try direct `vid.play()` first and
-      // fall back to `game.video.play()` (pending queue) only if rejected.
-      const p = vid.play?.();
-      if (p && typeof p.then === "function") {
-        p.then(() => {
-          autoplayBlockedVideos.delete(vid);
-          prunePendingVideo(vid);
-        }, () => {
-          if (token?.destroyed || texture?.destroyed || texture?.baseTexture?.destroyed) return;
-          if (!vid.currentSrc && !vid.getAttribute("src") && !vid.querySelector?.("source[src]")) return;
-          if (game.video?.locked) autoplayBlockedVideos.add(vid);
-          if (!hasPendingVideo(vid) && typeof game.video?.play === "function") {
-            Promise.resolve(game.video.play(vid, { volume: 0, offset })).catch(() => { /* noop */ });
-          }
-        });
-      } else if (vid.paused && game.video?.locked && !hasPendingVideo(vid) && typeof game.video?.play === "function") {
-        autoplayBlockedVideos.add(vid);
-        Promise.resolve(game.video.play(vid, { volume: 0, offset })).catch(() => { /* noop */ });
-      }
-    }
-  } catch { /* noop */ }
-}
-
-/** True for the ephemeral targetToken created by core's Token##handleTransitionChanges. */
-function isTransientTransitionToken(token) {
-  if (!token || token.isPreview || token._original) return false;
-  if (token.parent) return false;
-  const id = token.document?.id;
-  if (id && canvas.tokens?.get?.(id) === token) return false;
-  return true;
-}
-
-/**
- * Safely release an owned subject video when switching back to a static image:
- * if `mesh.texture` is still pointing at the video (because the new static image
- * is not in PIXI cache yet), load the static image first and only destroy the
- * old video texture once `mesh.texture` has been swapped onto the static image.
- */
-function releaseSubjectVideoForStatic(ring, token, mesh, { skipSync = false } = {}) {
-  const st = subjectVideoState.get(token);
-  if (!st || !st.owned || !st.texture || mesh.texture !== st.texture) {
-    destroySubjectVideo(token);
-    return;
-  }
-  const doc = token.document;
-  const targetSrc = doc?.ring?.subject?.texture || doc?.texture?.src || null;
-  const getTexFn = foundry.canvas?.getTexture ?? globalThis.getTexture;
-  const cachedStatic = (targetSrc && !hasVideoExtension(targetSrc) && typeof getTexFn === "function")
-    ? getTexFn(targetSrc)
-    : null;
-  if (textureUsable(cachedStatic)) {
-    mesh.texture = cachedStatic;
-    destroySubjectVideo(token);
-    if (!skipSync) syncRingAfterVideoTexture(ring, token, mesh);
-    return;
-  }
-  const loadFn = foundry.canvas?.loadTexture ?? globalThis.loadTexture;
-  if (!targetSrc || hasVideoExtension(targetSrc) || typeof loadFn !== "function") {
-    if (textureUsable(token.texture) && token.texture !== st.texture) {
-      mesh.texture = token.texture;
-    }
-    destroySubjectVideo(token);
-    if (!skipSync) syncRingAfterVideoTexture(ring, token, mesh);
-    return;
-  }
-  if (st.loadingSrc === targetSrc) return;
-  const gen = ++st.generation;
-  st.loadingSrc = targetSrc;
-  Promise.resolve(loadFn(targetSrc)).then((staticTex) => {
-    if (st.generation !== gen) return;
-    st.loadingSrc = null;
-    if (token.destroyed || !token.mesh || token.mesh.destroyed) return;
-    if (textureUsable(staticTex)) token.mesh.texture = staticTex;
-    destroySubjectVideo(token);
-    syncRingAfterVideoTexture(ring, token, token.mesh);
-  }).catch(() => {
-    if (st.generation !== gen) return;
-    st.loadingSrc = null;
-    if (token.destroyed) return;
-    if (token.mesh && !token.mesh.destroyed && textureUsable(token.texture) && token.texture !== st.texture) {
-      token.mesh.texture = token.texture;
-    }
-    destroySubjectVideo(token);
-  });
-}
-
-function applySubjectVideo(ring, mesh, { skipSync = false } = {}) {
-  const token = ring?.token;
-  mesh ??= token?.mesh;
-  if (!token || token.destroyed || !mesh || mesh.destroyed || !token.document?.ring?.enabled) {
-    destroySubjectVideo(token);
-    return;
-  }
-
-  const doc = token.document;
-  // Do not spin up a hardware video decoder for tokens hidden from non-GM players.
-  if (doc.hidden && !game.user?.isGM) {
-    releaseSubjectVideoForStatic(ring, token, mesh, { skipSync });
-    return;
-  }
-
-  const videoPath = getEffectiveSubjectVideo(doc);
-
-  // Case 1: explicit subject video flag (`flags.multiple-rings.subjectVideo`)
-  if (videoPath && hasVideoExtension(videoPath)) {
-    // Ephemeral transition targetToken: core already loaded targetTexture for a
-    // single snapshot frame — never clone a dedicated video decoder for it.
-    if (isTransientTransitionToken(token)) {
-      const getTexFn = foundry.canvas?.getTexture ?? globalThis.getTexture;
-      const cachedVideo = typeof getTexFn === "function" ? getTexFn(videoPath) : null;
-      const baseTex = textureUsable(cachedVideo) ? cachedVideo
-        : (textureUsable(token.texture) ? token.texture : null);
-      if (textureUsable(baseTex) && mesh.texture !== baseTex) {
-        mesh.texture = baseTex;
-      }
-      return;
-    }
-
-    let st = subjectVideoState.get(token);
-    if (!st) {
-      st = { src: null, loadingSrc: null, texture: null, owned: false, generation: 0 };
-      subjectVideoState.set(token, st);
-    }
-    // Fast-path: already bound and playing — avoid redundant mesh/shader reconfiguration
-    if (st.src === videoPath && textureUsable(st.texture)) {
-      ensureVideoPlaying(token, st.texture);
-      if (mesh.texture !== st.texture) {
-        mesh.texture = st.texture;
-        if (!skipSync) syncRingAfterVideoTexture(ring, token, mesh);
-      }
-      return;
-    }
-    // Same video already loading in-flight — don't abort and duplicate cloneTexture
-    if (st.loadingSrc === videoPath) return;
-
-    // Preview clone (TokenConfig / drag preview): synchronously reuse the original
-    // token's already-playing video texture (owned: false) so opening TokenConfig
-    // never flashes the static fallback portrait for even a single frame.
-    const origSt = token._original ? subjectVideoState.get(token._original) : null;
-    if (origSt && origSt.src === videoPath && textureUsable(origSt.texture)) {
-      const prevOwned = st.owned;
-      const prevTex = st.texture;
-      st.generation = (st.generation ?? 0) + 1;
-      st.loadingSrc = null;
-      st.src = videoPath;
-      st.texture = origSt.texture;
-      st.owned = false;
-      activeSubjectVideoTokens.delete(token);
-      ensureVideoPlaying(token, origSt.texture);
-      if (mesh.texture !== origSt.texture) {
-        mesh.texture = origSt.texture;
-        if (!skipSync) syncRingAfterVideoTexture(ring, token, mesh);
-      }
-      if (prevOwned && prevTex && prevTex !== origSt.texture) {
-        const borrower = findPreviewBorrower(prevTex, token);
-        if (borrower) {
-          const bst = subjectVideoState.get(borrower);
-          if (bst) { bst.owned = true; activeSubjectVideoTokens.add(borrower); }
-        } else {
-          releaseVideoTexture(prevTex);
-        }
-      }
-      return;
-    }
-
-    // Keep any previous video alive until the new one finishes loading so the
-    // mesh never flashes a destroyed BaseTexture mid-transition.
-    const prevOwned = st.owned;
-    const prevTex = st.texture;
-    const gen = ++st.generation;
-    st.loadingSrc = videoPath;
-
-    // If base video texture is already cached in PIXI, bind it synchronously while
-    // cloning so even a freshly placed token never flashes the static portrait.
-    const getTexFn = foundry.canvas?.getTexture ?? globalThis.getTexture;
-    const cachedBase = typeof getTexFn === "function" ? getTexFn(videoPath) : null;
-    if (textureUsable(cachedBase) && mesh.texture !== cachedBase) {
-      mesh.texture = cachedBase;
-      if (!skipSync) syncRingAfterVideoTexture(ring, token, mesh);
-    }
-
-    const loadFn = foundry.canvas?.loadTexture ?? globalThis.loadTexture;
-    if (typeof loadFn !== "function") {
-      st.loadingSrc = null;
-      return;
-    }
-
-    Promise.resolve(loadFn(videoPath)).then(async (baseTex) => {
-      if (st.generation !== gen) return;
-      if (token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
-        || (token.document.hidden && !game.user?.isGM)) {
-        st.loadingSrc = null;
-        return;
-      }
-      const baseVid = game.video?.getVideoSource?.(baseTex);
-      let finalTex = baseTex;
-      let owned = false;
-      if (baseVid && typeof game.video?.cloneTexture === "function") {
-        finalTex = await game.video.cloneTexture(baseVid);
-        if (textureUsable(finalTex)) {
-          owned = true;
-        } else {
-          if (finalTex) releaseVideoTexture(finalTex);
-          finalTex = baseTex;
-        }
-      }
-      if (st.generation !== gen) {
-        if (owned) releaseVideoTexture(finalTex);
-        return;
-      }
-      if (token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
-        || (token.document.hidden && !game.user?.isGM)) {
-        st.loadingSrc = null;
-        if (owned) releaseVideoTexture(finalTex);
-        return;
-      }
-      // Start playback & seek off-screen first, then wait until the decoded frame is ready
-      // (readyState >= 2 && !seeking) before swapping mesh.texture so the token never blinks blank.
-      ensureVideoPlaying(token, finalTex);
-      await waitForVideoFrameReady(finalTex);
-      if (st.generation !== gen) {
-        if (owned) releaseVideoTexture(finalTex);
-        return;
-      }
-      if (token.destroyed || !token.mesh || token.mesh.destroyed || !token.document?.ring?.enabled
-        || (token.document.hidden && !game.user?.isGM)) {
-        st.loadingSrc = null;
-        if (owned) releaseVideoTexture(finalTex);
-        return;
-      }
-      if (!textureUsable(finalTex)) {
-        st.loadingSrc = null;
-        if (owned) releaseVideoTexture(finalTex);
-        return;
-      }
-      finalTex.baseTexture?.update?.();
-      st.loadingSrc = null;
-      st.src = videoPath;
-      st.texture = finalTex;
-      st.owned = owned;
-      if (owned) activeSubjectVideoTokens.add(token);
-      else activeSubjectVideoTokens.delete(token);
-      token.mesh.texture = finalTex;
-      if (prevOwned && prevTex && prevTex !== finalTex) {
-        const borrower = findPreviewBorrower(prevTex, token);
-        if (borrower) {
-          const bst = subjectVideoState.get(borrower);
-          if (bst) { bst.owned = true; activeSubjectVideoTokens.add(borrower); }
-        } else {
-          releaseVideoTexture(prevTex);
-        }
-      }
-      syncRingAfterVideoTexture(ring, token, token.mesh);
-    }).catch((err) => {
-      if (st.generation === gen) st.loadingSrc = null;
-      console.warn(`${MODULE_ID} | failed to load subject video "${videoPath}"`, err);
-    });
-    return;
-  }
-
-  // Case 2: video placed directly in `texture.src` with no explicit OR inferred static subject
-  const hasDistinctStatic = Boolean(doc._source?.ring?.subject?.texture)
-    || (doc.ring?.subject?.texture && doc.ring.subject.texture !== doc.texture?.src);
-  if (token.isVideo && textureUsable(token.texture) && !hasDistinctStatic) {
-    if (mesh.texture !== token.texture) {
-      mesh.texture = token.texture;
-      destroySubjectVideo(token);
-      ensureVideoPlaying(token, token.texture, { randomize: false });
-      if (!skipSync) syncRingAfterVideoTexture(ring, token, mesh);
-    } else {
-      destroySubjectVideo(token);
-    }
-    return;
-  }
-
-  // Switching away from a video subject to a static image (or no video at all)
-  releaseSubjectVideoForStatic(ring, token, mesh, { skipSync });
-}
-
-/**
  * Stored (non-effect) ring choice of a document: its own non-empty flag or,
  * when unset/Default (""), the actor's prototype token choice. Uses `baseActor`
  * when available so reading an unlinked token's fallback never materializes
@@ -957,7 +302,10 @@ function storedRingValue(doc) {
   if (!doc) return null;
   const own = getOwnRingId(doc);
   if (own) return own;
-  const proto = (doc.baseActor ?? actorOf(doc))?.prototypeToken;
+  // On TokenDocument, read prototype fallback exclusively from `baseActor`:
+  // falling back to `actorOf(doc)` would read an orphaned `syntheticActor.prototypeToken`
+  // after `deleteActor` removes the world Actor.
+  const proto = (doc.documentName === "Token" ? doc.baseActor : actorOf(doc))?.prototypeToken;
   if (!proto || proto === doc) return null;
   return getOwnRingId(proto);
 }
@@ -973,7 +321,8 @@ function storedRingValue(doc) {
  */
 function getEffectiveRingId(doc) {
   if (!doc) return null;
-  const ae = effectRingOverride(actorOf(doc));
+  const origDoc = previewOrigDoc(doc);
+  const ae = effectRingOverride(actorOf(origDoc ?? doc));
   if (ae !== undefined) return ae || null;
   return storedRingValue(doc);
 }
@@ -1002,7 +351,7 @@ function getRingChoices({ indexedOnly = false } = {}) {
 
 function colorToLE(value, fallback = null) {
   try {
-    const ColorClass = foundry.utils.Color ?? globalThis.Color;
+    const ColorClass = foundry.utils.Color;
     if (value === undefined || value === null || !ColorClass) return fallback;
     const c = ColorClass.from(value);
     return c.valid ? c.littleEndian : fallback;
@@ -1044,11 +393,6 @@ function isFailed(cfgId) {
     return false;
   }
   return true;
-}
-
-function textureUsable(tex) {
-  const bt = tex?.baseTexture;
-  return !!bt && bt.valid && !bt.destroyed && !!bt.resource?.source;
 }
 
 function redrawToken(t) {
@@ -1180,10 +524,13 @@ function syncStaleTokenRings() {
  */
 function resolveSheetURL(img, sheetSrc) {
   img = String(img);
-  if (/^(data|blob|https?|ftp):/i.test(img) || img.startsWith("/")) return img;
+  if (/^(data|blob|https?|ftp):/i.test(img)) return img;
   try {
-    return new URL(img, new URL(sheetSrc, location.origin)).href;
+    const base = (typeof document !== "undefined" && document?.baseURI) ? document.baseURI : location.href;
+    if (img.startsWith("/")) return new URL(img, base).href;
+    return new URL(img, new URL(sheetSrc, base)).href;
   } catch {
+    if (img.startsWith("/")) return img;
     const dir = sheetSrc.slice(0, sheetSrc.lastIndexOf("/") + 1);
     return dir + img;
   }
@@ -1233,12 +580,24 @@ function indexSheet({ cfgId, cfg, json }) {
   }
 
   const rects = [];
+  const topByBase = new Map();
   for (const [name, f] of Object.entries(frames)) {
     const fr = f?.frame;
     if (!validRect(fr)) continue;
+    if (name.endsWith("-top")) {
+      const baseName = name.slice(0, -4);
+      if (!frames[baseName]) {
+        console.warn(`${MODULE_ID} | sheet ${cfg.spritesheet}: inline overlay "${name}" has no matching base frame — skipped`);
+        continue;
+      }
+      const key = `${cfgId}:${name}`;
+      rects.push({ key, data: { frame: fr }, w: fr.w, h: fr.h, isTop: true, imageOverride: null });
+      topByBase.set(baseName, key);
+      continue;
+    }
     rects.push({ key: `${cfgId}:${name}`, data: f, w: fr.w, h: fr.h });
   }
-  if (!rects.length) {
+  if (!rects.some(r => !r.isTop)) {
     console.warn(`${MODULE_ID} | sheet ${cfg.spritesheet} has no drawable frames — skipped`);
     return;
   }
@@ -1249,7 +608,6 @@ function indexSheet({ cfgId, cfg, json }) {
   // (`image` + `frame`, resolved relative to the sheet URL). Neither
   // PIXI nor the core ring renderer read that block, so with the module
   // disabled the sheet behaves as a normal ring sheet.
-  const topByBase = new Map();
   const overlayDefs = (json.config ?? {}).overlays;
   if (overlayDefs && typeof overlayDefs === "object") {
     for (const [baseName, ov] of Object.entries(overlayDefs)) {
@@ -1260,6 +618,12 @@ function indexSheet({ cfgId, cfg, json }) {
         continue;
       }
       const key = `${cfgId}:${baseName}-top`;
+      // Replace any inline `*-top` frame for the same base so explicit
+      // `config.overlays` takes precedence without duplicating rect keys.
+      if (topByBase.has(baseName)) {
+        const idx = rects.findIndex(r => r.key === key);
+        if (idx >= 0) rects.splice(idx, 1);
+      }
       rects.push({
         key,
         data: { frame: fr },
@@ -1274,14 +638,19 @@ function indexSheet({ cfgId, cfg, json }) {
 
   rects.sort((a, b) => b.h - a.h);
 
+  const safeGridTarget = (v) => {
+    const n = Number(v);
+    return (Number.isFinite(n) && n > 0) ? n : 1;
+  };
+
   // Group frames into size variants: a base frame plus its optional
   // -bkg/-msk/-top companions targets one token grid size, and a placed
   // token resolves exactly one variant via getRingDataBySize. Only the
   // variants in actual use get baked (see bakeRects).
   const variantTargets = new Map();
   for (const r of rects) {
-    if (r.isTop || r.key.endsWith("-bkg") || r.key.endsWith("-msk")) continue;
-    variantTargets.set(r.key, r.data.gridTarget ?? 1);
+    if (r.isTop || r.key.endsWith("-bkg") || r.key.endsWith("-msk") || r.key.endsWith("-top")) continue;
+    variantTargets.set(r.key, safeGridTarget(r.data.gridTarget));
   }
   for (const r of rects) {
     r.variant = variantBaseKey(r.key);
@@ -1314,6 +683,10 @@ function indexSheet({ cfgId, cfg, json }) {
   const defBC = colorToLE(src.config.defaultBackgroundColor);
   const DEFAULT_RING_THICKNESS = 0.1269848;
   const DEFAULT_SUBJECT_THICKNESS = 0.6666666;
+  const safeRingThickness = (v) => {
+    const n = Number(v);
+    return (Number.isFinite(n) && n + DEFAULT_SUBJECT_THICKNESS > 1e-4) ? n : DEFAULT_RING_THICKNESS;
+  };
 
   sheetFrameIds.set(cfgId, new Set(rects.map(r => r.key)));
 
@@ -1327,18 +700,18 @@ function indexSheet({ cfgId, cfg, json }) {
 
   const packEntries = [];
   for (const r of rects) {
-    if (r.isTop || r.key.endsWith("-bkg") || r.key.endsWith("-msk")) continue;
+    if (r.isTop || r.key.endsWith("-bkg") || r.key.endsWith("-msk") || r.key.endsWith("-top")) continue;
     const fm = r.data;
     const rc = colorToLE(fm.ringColor, defRC);
     const bc = colorToLE(fm.backgroundColor, defBC);
-    const ringThickness = fm.ringThickness ?? DEFAULT_RING_THICKNESS;
+    const ringThickness = safeRingThickness(fm.ringThickness);
     const topName = topByBase.get(r.key.slice(cfgId.length + 1));
     const regEntry = {
       ringName: r.key,
       bkgName: `${r.key}-bkg`,
       maskName: `${r.key}-msk`,
       colorBand: foundry.utils.deepClone(fm.colorBand ?? defBand),
-      gridTarget: fm.gridTarget ?? 1,
+      gridTarget: safeGridTarget(fm.gridTarget),
       defaultRingColorLittleEndian: rc,
       defaultBackgroundColorLittleEndian: bc,
       subjectScaleAdjustment: 1 / (ringThickness + DEFAULT_SUBJECT_THICKNESS),
@@ -1383,6 +756,12 @@ async function preloadRegistries() {
   // requiresReload, so it never changes under a running session.
   let worldSetting = null;
   try { worldSetting = game.settings.get("core", "dynamicTokenRing") ?? null; } catch { /* noop */ }
+  // Non-GM clients cannot reset a stale MEGA_ID world setting, so fall back locally
+  // to coreSteel instead of failing activation with WarnBuildFailed.
+  if (worldSetting === MEGA_ID) {
+    worldSetting = foundry.canvas?.placeables?.tokens?.TokenRingConfig
+      ?.CORE_TOKEN_RINGS?.coreSteel?.id ?? "coreSteel";
+  }
   worldConfigId ??= worldSetting;
   const worldIndexed = sheetFrameIds.has(worldConfigId);
   console.log(`${MODULE_ID} | world ring setting "${worldConfigId}" ${worldIndexed ? "indexed" : "NOT indexed"}; ` +
@@ -1398,7 +777,9 @@ function planningSet(exclude = null) {
   for (const id of materialized.keys()) {
     if (!exclude?.has(id)) set.add(id);
   }
-  for (const id of pendingSheets.keys()) set.add(id);
+  for (const id of pendingSheets.keys()) {
+    if (!isFailed(id)) set.add(id);
+  }
   for (const t of sceneRingWearers()) {
     if (!ringShown(t)) continue;
     const id = effectivePackOf(t);
@@ -1410,18 +791,27 @@ function planningSet(exclude = null) {
 
 /**
  * Deterministic bake order shared by the planner and the rebuild, so the
- * simulated layout is exactly the one that gets baked: world default first,
- * then baked packs by recency, then packs still waiting for their first bake
- * (they are appended after the rebuild).
+ * simulated layout is exactly the one that gets baked. Packs with top-layer
+ * overlays are grouped into the top rows first so the shadow atlas only needs
+ * their height (`topAtlasH <= atlasH`); within each group: world default,
+ * baked packs by recency, then packs waiting for their first bake.
  */
-function bakeOrder(ids) {
+function bakeOrder(ids, rectsById = null) {
   const mru = (a, b) => (lastUsed.get(b) ?? 0) - (lastUsed.get(a) ?? 0);
-  const rest = ids.filter(id => id !== worldConfigId);
-  return [
-    ...(ids.includes(worldConfigId) ? [worldConfigId] : []),
-    ...rest.filter(id => materialized.has(id)).sort(mru),
-    ...rest.filter(id => !materialized.has(id)).sort(mru)
-  ];
+  const sortGroup = group => {
+    const rest = group.filter(id => id !== worldConfigId);
+    return [
+      ...(group.includes(worldConfigId) ? [worldConfigId] : []),
+      ...rest.filter(id => materialized.has(id)).sort(mru),
+      ...rest.filter(id => !materialized.has(id)).sort(mru)
+    ];
+  };
+  if (!topLayerClasses) return sortGroup(ids);
+  const hasTop = id => hasOverlayRects(rectsById ? (rectsById.get(id) ?? []) : (sheetSources.get(id)?.rects ?? []));
+  const withTop = ids.filter(hasTop);
+  if (!withTop.length || withTop.length === ids.length) return sortGroup(ids);
+  const withoutTop = ids.filter(id => !hasTop(id));
+  return [...sortGroup(withTop), ...sortGroup(withoutTop)];
 }
 
 /* ------------------------------------------------------------------ */
@@ -1504,13 +894,26 @@ function isTokenPreviewObject(c) {
 }
 
 /**
- * Everything currently rendered on the canvas that displays (or previews) a
- * ring: placed tokens on the viewed level(s) plus open config/drag previews.
+ * Tokens/previews displaying a ring. With `allLevels: true`, includes token
+ * documents from other levels of the current scene so atlas planning, variant
+ * sizing, density caps, and eviction survive floor transitions cleanly.
  */
-function ringWearers() {
+function ringWearers({ allLevels = false } = {}) {
   const out = [];
+  const seenIds = allLevels ? new Set() : null;
   for (const t of canvas.tokens?.placeables ?? []) {
-    if (t && !t.destroyed) out.push(t);
+    if (!t || t.destroyed) continue;
+    out.push(t);
+    if (seenIds) {
+      const id = tokenDocOf(t)?.id;
+      if (id) seenIds.add(id);
+    }
+  }
+  if (allLevels) {
+    for (const doc of canvas.scene?.tokens ?? []) {
+      if (!doc?.id || seenIds.has(doc.id)) continue;
+      out.push(doc);
+    }
   }
   for (const c of canvas.tokens?._configPreview?.children ?? []) {
     if (c && !c.destroyed && c._previewType === "config") out.push(c);
@@ -1521,32 +924,8 @@ function ringWearers() {
   return out;
 }
 
-/**
- * Every token/preview belonging to the current scene across ALL levels (plus
- * open previews). Used for atlas planning, variant sizing, density caps, and
- * eviction so switching between levels of the same scene never evicts and
- * rebuilds the atlas on every floor transition.
- */
 function sceneRingWearers() {
-  const out = [];
-  const seenIds = new Set();
-  for (const t of canvas.tokens?.placeables ?? []) {
-    if (!t || t.destroyed) continue;
-    out.push(t);
-    const id = tokenDocOf(t)?.id;
-    if (id) seenIds.add(id);
-  }
-  for (const doc of canvas.scene?.tokens ?? []) {
-    if (!doc?.id || seenIds.has(doc.id)) continue;
-    out.push(doc);
-  }
-  for (const c of canvas.tokens?._configPreview?.children ?? []) {
-    if (c && !c.destroyed && c._previewType === "config") out.push(c);
-  }
-  for (const c of canvas.tokens?.preview?.children ?? []) {
-    if (isTokenPreviewObject(c)) out.push(c);
-  }
-  return out;
+  return ringWearers({ allLevels: true });
 }
 
 /** True while any token on the current scene (any level) or open preview renders the given pack. */
@@ -1610,50 +989,44 @@ function hasUnusedVariants(cfgId, wearers = sceneRingWearers()) {
  * while 1×1 tokens on multi-variant packs keep their 512px medium frames at
  * 100% even when a 3×3 token shares the pack.
  */
+function maxCapForSizes(cfgId, frameByVariant, pxPerCell, sizes) {
+  let maxCap = 0;
+  for (const size of sizes) {
+    const vKey = resolveVariantKey(cfgId, size);
+    const frameSide = vKey ? frameByVariant.get(vKey) : 0;
+    if (frameSide > 0) maxCap = Math.max(maxCap, (pxPerCell * size) / frameSide);
+  }
+  return maxCap;
+}
+
 /** O(1) density-cap requirement for a single token against a pack's baked frames. */
 function tokenScaleCap(cfgId, token) {
   const frameByVariant = sheetSources.get(cfgId)?.frameByVariant;
   if (!frameByVariant?.size) return 1;
-  const visualScale = Math.max(1, sheetScale.get(cfgId) ?? 1);
-  const pxPerCell = RING_PX_PER_CELL * visualScale;
-  let maxCap = 0;
-  const considerSize = size => {
-    const vKey = resolveVariantKey(cfgId, size);
-    const frameSide = vKey ? frameByVariant.get(vKey) : 0;
-    if (frameSide > 0) maxCap = Math.max(maxCap, (pxPerCell * size) / frameSide);
-  };
-  considerSize(tokenRingSize(token));
-  considerSize(tokenTargetRingSize(token));
-  if (cfgId === worldConfigId || maxCap === 0) considerSize(1);
+  const pxPerCell = RING_PX_PER_CELL * Math.max(1, sheetScale.get(cfgId) ?? 1);
+  const sizes = [tokenRingSize(token), tokenTargetRingSize(token)];
+  let maxCap = maxCapForSizes(cfgId, frameByVariant, pxPerCell, sizes);
+  if (cfgId === worldConfigId || maxCap === 0) {
+    maxCap = Math.max(maxCap, maxCapForSizes(cfgId, frameByVariant, pxPerCell, [1]));
+  }
   return maxCap > 0 ? Math.min(1, maxCap) : 1;
 }
 
 function packScaleCap(cfgId, rects = bakeRects(cfgId), wearers = sceneRingWearers()) {
   if (!rects.length) return 1;
-  let frameByVariant = sheetSources.get(cfgId)?.frameByVariant;
-  if (!frameByVariant) {
-    const allRects = sheetSources.get(cfgId)?.rects ?? rects;
-    frameByVariant = new Map();
-    for (const r of allRects) {
-      if (r.isTop) continue;
-      const prev = frameByVariant.get(r.variant) ?? 0;
-      frameByVariant.set(r.variant, Math.max(prev, r.data.frame.w, r.data.frame.h));
-    }
-  }
-  const visualScale = Math.max(1, sheetScale.get(cfgId) ?? 1);
-  const pxPerCell = RING_PX_PER_CELL * visualScale;
+  const frameByVariant = sheetSources.get(cfgId)?.frameByVariant;
+  const pxPerCell = RING_PX_PER_CELL * Math.max(1, sheetScale.get(cfgId) ?? 1);
   let maxCap = 0;
-  const considerSize = size => {
-    const vKey = resolveVariantKey(cfgId, size);
-    const frameSide = vKey ? frameByVariant.get(vKey) : 0;
-    if (frameSide > 0) maxCap = Math.max(maxCap, (pxPerCell * size) / frameSide);
-  };
-  for (const t of wearers) {
-    if (!ringShown(t) || effectivePackOf(t) !== cfgId) continue;
-    considerSize(tokenRingSize(t));
-    considerSize(tokenTargetRingSize(t));
+  if (frameByVariant?.size) {
+    const sizes = [];
+    for (const t of wearers) {
+      if (!ringShown(t) || effectivePackOf(t) !== cfgId) continue;
+      sizes.push(tokenRingSize(t), tokenTargetRingSize(t));
+    }
+    if (cfgId === worldConfigId || !sizes.length) sizes.push(1);
+    maxCap = maxCapForSizes(cfgId, frameByVariant, pxPerCell, sizes);
+    if (maxCap === 0) maxCap = maxCapForSizes(cfgId, frameByVariant, pxPerCell, [1]);
   }
-  if (cfgId === worldConfigId || maxCap === 0) considerSize(1);
   if (maxCap === 0) {
     let maxFrame = 0;
     for (const r of rects) maxFrame = Math.max(maxFrame, r.data.frame.w, r.data.frame.h);
@@ -1705,32 +1078,50 @@ function shelfPlace(st, w, h, width) {
   return pos;
 }
 
-/** Packed height of the given packs, each at its own scale (Infinity when a
- * frame is wider than the atlas). */
-function simulateHeight(width, packIds, scaleOf, rectsById) {
+/** Packed heights of the given packs: total atlas height and the bottom Y
+ * reached by frames that carry a top-layer overlay (Infinity when a frame is
+ * wider than the atlas). */
+function simulateLayout(width, packIds, scaleOf, rectsById) {
   const st = { x: 0, y: 0, rowH: 0 };
+  let topNeeded = 0;
   for (const cfgId of packIds) {
     const s = scaleOf(cfgId) ?? 1;
-    for (const r of mainRects(rectsById.get(cfgId) ?? [])) {
+    const rects = rectsById.get(cfgId) ?? [];
+    const topVariants = new Set();
+    for (const r of rects) {
+      if (r.isTop) topVariants.add(r.variant);
+    }
+    for (const r of mainRects(rects)) {
       const { w, h } = scaledFrameSize(r.data.frame, s);
-      if (w > width) return Infinity;
-      shelfPlace(st, w, h, width);
+      if (w > width) return { height: Infinity, topHeight: Infinity };
+      const pos = shelfPlace(st, w, h, width);
+      if (topVariants.has(r.key)) {
+        topNeeded = Math.max(topNeeded, pos.y + h + SLOT_PAD);
+      }
     }
   }
-  return st.y + st.rowH;
+  return { height: st.y + st.rowH, topHeight: topNeeded };
+}
+
+function computeAtlasHeadroom(needed) {
+  return Math.min(ATLAS_HEADROOM_MAX,
+    Math.max(ATLAS_HEADROOM_MIN, Math.ceil(needed * ATLAS_HEADROOM_RATIO)));
 }
 
 /**
  * Assign every pack its starting scale (the density cap — fully automatic),
  * then step the least important packs down the ladder until the full layout
- * fits the size limit. The atlas width is a choice too: a layout that fits
- * at the full width always beats degrading packs.
+ * fits the size limit. Evaluates power-of-two candidate widths up to maxSide
+ * and picks the smallest-area layout (main + compact top atlas) among those
+ * preserving best quality.
  */
 function planScales(maxSide, { exclude = null } = {}) {
-  const ids = bakeOrder(planningSet(exclude));
+  const rawIds = planningSet(exclude);
   // Only the size variants placed tokens actually use count against the budget
-  const rectsById = new Map(ids.map(id => [id, bakeRects(id)]));
-  const startById = new Map(ids.map(id => [id, packStartScale(id, rectsById.get(id))]));
+  const rectsById = new Map(rawIds.map(id => [id, bakeRects(id)]));
+  const ids = bakeOrder(rawIds, rectsById);
+  const startById = new Map(ids.map(id => [id, packScaleCap(id, rectsById.get(id))]));
+  const needTop = !!topLayerClasses && ids.some(id => hasOverlayRects(rectsById.get(id) ?? []));
 
   // Packs degrade by staleness. The world pack has no special priority —
   // it degrades like any other pack, down to its floor (never above its
@@ -1745,9 +1136,9 @@ function planScales(maxSide, { exclude = null } = {}) {
     for (const id of ids) {
       assign.set(id, startById.get(id) ?? 1);
     }
-    let needed = simulateHeight(width, ids, id => assign.get(id), rectsById);
+    let sim = simulateLayout(width, ids, id => assign.get(id), rectsById);
     let guard = degradeOrder.length * SCALE_STEPS.length + 2;
-    while (needed > maxSide && guard-- > 0) {
+    while (sim.height > maxSide && guard-- > 0) {
       // Degrade round-robin: each pass steps every eligible pack down one
       // rung, so quality stays even across rings instead of sinking single
       // packs to the bottom. Priority only decides who yields first.
@@ -1757,25 +1148,64 @@ function planScales(maxSide, { exclude = null } = {}) {
         if (next === null || next < scaleFloor(id) - 1e-9) continue;
         assign.set(id, next);
         progressed = true;
-        needed = simulateHeight(width, ids, innerId => assign.get(innerId), rectsById);
-        if (needed <= maxSide) break;
+        sim = simulateLayout(width, ids, innerId => assign.get(innerId), rectsById);
+        if (sim.height <= maxSide) break;
       }
       if (!progressed) break; // everyone is at their floor / bottom rung
     }
-    return { width, assign, needed, minScale: Math.min(...assign.values(), 1) };
+    const clampedNeeded = Number.isFinite(sim.height) ? Math.max(1, Math.ceil(sim.height)) : maxSide;
+    const height = Math.min(maxSide, clampedNeeded + computeAtlasHeadroom(clampedNeeded));
+    let topHeight = 0;
+    if (needTop && sim.topHeight > 0) {
+      const clampedTop = Number.isFinite(sim.topHeight) ? Math.max(1, Math.ceil(sim.topHeight)) : height;
+      // When every packed row belongs to overlay packs, keep headroom in the
+      // shadow atlas too so variant top-ups append without forcing a rebuild;
+      // otherwise trim the shadow atlas tightly to the top overlay rows.
+      topHeight = clampedTop >= clampedNeeded ? height : Math.min(height, clampedTop);
+    }
+    let minRelScale = 1;
+    for (const [id, sc] of assign) {
+      const start = startById.get(id) ?? 1;
+      if (start > 0) minRelScale = Math.min(minRelScale, sc / start);
+    }
+    return {
+      width,
+      height,
+      topHeight,
+      area: width * (height + topHeight),
+      assign,
+      needed: sim.height,
+      minScale: Math.min(...assign.values(), 1),
+      minRelScale
+    };
   };
 
-  // Evaluate candidate widths: a layout that fits beats one that doesn't,
-  // then the one preserving quality best; the narrower atlas wins ties
-  // (less VRAM). Scaling changes are reported once per pack for the winning plan.
-  const candidates = [...new Set([Math.min(2048, maxSide), maxSide])].map(planAtWidth);
+  // Evaluate power-of-two candidate widths up to maxSide: a layout that fits
+  // beats one that doesn't, then highest preserved relative quality (so a
+  // single density-capped 0.25 pack does not mask degradation of 1.0 packs),
+  // then smallest combined pixel area (least VRAM), then narrower width.
+  const widthSteps = [2048, 4096, 8192, maxSide].filter(w => w <= maxSide);
+  const candidates = [...new Set(widthSteps.length ? widthSteps : [maxSide])]
+    .sort((a, b) => a - b)
+    .map(planAtWidth);
   const fits = c => c.needed <= maxSide;
   const best = candidates.reduce((a, b) => {
     if (fits(a) !== fits(b)) return fits(b) ? b : a;
-    return b.minScale > a.minScale + 1e-9 ? b : a;
+    if (Math.abs(b.minRelScale - a.minRelScale) > 1e-9) return b.minRelScale > a.minRelScale ? b : a;
+    if (b.area !== a.area) return b.area < a.area ? b : a;
+    return b.width < a.width ? b : a;
   });
-  const needTop = !!topLayerClasses && ids.some(id => hasOverlayRects(rectsById.get(id) ?? []));
-  return { assign: best.assign, width: best.width, needed: best.needed, order: ids, needTop, rectsById, startById };
+  return {
+    assign: best.assign,
+    width: best.width,
+    height: best.height,
+    topHeight: best.topHeight,
+    needed: best.needed,
+    order: ids,
+    needTop,
+    rectsById,
+    startById
+  };
 }
 
 /** Commit planned scale-change log entries once an atlas generation activates. */
@@ -1829,16 +1259,35 @@ function createAtlas({ exclude = null } = {}) {
   const maxSide = atlasMaxSide();
   const plan = planScales(maxSide, { exclude });
   const width = plan.width;
-  const needed = Number.isFinite(plan.needed) ? Math.max(1, Math.ceil(plan.needed)) : maxSide;
-  const headroom = Math.min(ATLAS_HEADROOM_MAX,
-    Math.max(ATLAS_HEADROOM_MIN, Math.ceil(needed * ATLAS_HEADROOM_RATIO)));
-  const height = Math.min(maxSide, needed + headroom);
+  const height = plan.height;
+  const topHeight = plan.topHeight;
 
-  // Create everything first: a failure must not leave half-swapped state
+  // Create every GPU/2D resource into locals first so any failure (OOM,
+  // BaseTexture/Spritesheet error) leaves live globals completely untouched.
+  const texOpts = atlasTextureOptions();
   const main = newCanvas(width, height);
+  let mainBT = null;
+  let mainSheet = null;
+  try {
+    mainBT = PIXI.BaseTexture.from(main.canvas, texOpts);
+    mainSheet = new PIXI.Spritesheet(mainBT, { frames: {}, meta: { scale: "1" } });
+  } catch (e) {
+    try { mainBT?.destroy?.(); } catch { /* noop */ }
+    main.canvas.width = 0; main.canvas.height = 0;
+    throw e;
+  }
+
   let top = null;
-  if (plan.needTop) {
-    try { top = newCanvas(width, height); } catch (e) {
+  let topBT = null;
+  if (plan.needTop && topHeight > 0) {
+    try {
+      top = newCanvas(width, topHeight);
+      topBT = PIXI.BaseTexture.from(top.canvas, texOpts);
+    } catch (e) {
+      try { topBT?.destroy?.(); } catch { /* noop */ }
+      if (top?.canvas) { top.canvas.width = 0; top.canvas.height = 0; }
+      top = null;
+      topBT = null;
       console.warn(`${MODULE_ID} | shadow atlas unavailable — overlays skipped`, e);
     }
   }
@@ -1848,13 +1297,16 @@ function createAtlas({ exclude = null } = {}) {
   // Before activation (`!booted`), any prior atlas is an uncommitted leftover
   // from a failed activation attempt and must be replaced directly instead of
   // entering `pendingGenerationSwap`.
-  if (retiredAtlas) {
-    destroyRetiredTextures(retiredAtlas, { immediate: true });
-    retiredAtlas = null;
+  const prevRetired = retiredAtlas;
+  retiredAtlas = null;
+  if (prevRetired) {
+    const liveRingBT = foundry.canvas?.placeables?.tokens?.TokenRing?.baseTexture;
+    const stillBound = Boolean(prevRetired.baseTexture && prevRetired.baseTexture === liveRingBT);
+    destroyRetiredTextures(prevRetired, { immediate: !stillBound });
   }
   const firstGeneration = !booted || !atlasBaseTexture;
   const priorUnbooted = firstGeneration && (atlasBaseTexture || topAtlasBaseTexture)
-    ? { sheet: atlasSheet, baseTexture: atlasBaseTexture, top: topAtlasBaseTexture }
+    ? { canvas: atlasCanvas, topCanvas: topAtlasCanvas, sheet: atlasSheet, baseTexture: atlasBaseTexture, top: topAtlasBaseTexture }
     : null;
   retiredAtlas = firstGeneration ? null : {
     canvas: atlasCanvas,
@@ -1864,6 +1316,9 @@ function createAtlas({ exclude = null } = {}) {
     topCanvas: topAtlasCanvas,
     topCtx: topAtlasCtx,
     top: topAtlasBaseTexture,
+    topH: topAtlasH,
+    slots: new Map([...sheetSlots.entries()].map(([k, v]) => [k, v.slice()])),
+    bakedTopVariants: new Set(bakedTopVariants),
     pack: { ...pack },
     scaleAssignments: new Map(scaleAssignments),
     appliedScaleCaps: new Map(appliedScaleCaps),
@@ -1880,20 +1335,18 @@ function createAtlas({ exclude = null } = {}) {
   plannedRects = plan.rectsById;
   atlasW = width;
   atlasH = height;
+  topAtlasH = top ? topHeight : 0;
   const scales = [...scaleAssignments].map(([id, s]) => `${id} ${(100 * s).toFixed(0)}%`).join(", ");
-  console.log(`${MODULE_ID} | bake budget (auto), atlas ${atlasW}x${atlasH}${top ? " (+overlay atlas)" : ""}, ` +
+  console.log(`${MODULE_ID} | bake budget (auto), atlas ${atlasW}x${atlasH}${top ? ` (+overlay ${atlasW}x${topAtlasH})` : ""}, ` +
     `size limit ${maxSide}; scales: ${scales}`);
 
   atlasCanvas = main.canvas;
   atlasCtx = main.ctx;
-  atlasBaseTexture = PIXI.BaseTexture.from(atlasCanvas, atlasTextureOptions());
-  atlasSheet = new PIXI.Spritesheet(atlasBaseTexture, {
-    frames: {},
-    meta: { scale: "1" }
-  });
+  atlasBaseTexture = mainBT;
+  atlasSheet = mainSheet;
   topAtlasCanvas = top?.canvas ?? null;
   topAtlasCtx = top?.ctx ?? null;
-  topAtlasBaseTexture = top ? PIXI.BaseTexture.from(topAtlasCanvas, atlasTextureOptions()) : null;
+  topAtlasBaseTexture = topBT;
   currentPlanNeedTop = !!plan.needTop;
   pack.x = 0; pack.y = 0; pack.rowH = 0;
 
@@ -1934,8 +1387,12 @@ function activeTopAtlasBaseTexture() {
 function destroyRetiredTextures(old, { immediate = false, retries = 15, delay = 2000 } = {}) {
   if (!old) return;
   const run = () => {
-    if (!immediate && canvas?.loading && retries > 0) {
-      destroyRetiredTextures(old, { immediate: false, retries: retries - 1, delay });
+    if (!immediate && canvas?.loading) {
+      if (retries > 0) {
+        destroyRetiredTextures(old, { immediate: false, retries: retries - 1, delay });
+      } else {
+        pendingRetiredDestroy.add(old);
+      }
       return;
     }
     const liveRingBT = foundry.canvas?.placeables?.tokens?.TokenRing?.baseTexture;
@@ -1958,11 +1415,7 @@ function destroyRetiredTextures(old, { immediate = false, retries = 15, delay = 
       && (old.baseTexture === atlasBaseTexture || old.baseTexture === activeBT);
     const referencedByRing = !!old.baseTexture && old.baseTexture === liveRingBT;
     if (baseStillActive || referencedByRing || referencedByCache) {
-      // Keep both baseTexture and top alive while the retired generation is
-      // still referenced; if an in-flight Assets.load() raced commitAtlas()
-      // and put the old sheet back into cache (or TokenRing still points at
-      // it), repair cache/UVs and schedule a retry.
-      if (!baseStillActive && retries > 0) {
+      if (!baseStillActive) {
         if (referencedByRing && !canvas?.loading) {
           ensureAtlasActive({ rebuildUVs: true });
           const nextRingBT = foundry.canvas?.placeables?.tokens?.TokenRing?.baseTexture;
@@ -1970,10 +1423,20 @@ function destroyRetiredTextures(old, { immediate = false, retries = 15, delay = 
         } else {
           ensureAtlasActive({ rebuildUVs: false });
         }
-        destroyRetiredTextures(old, { immediate: false, retries: retries - 1, delay });
+        if (retries > 0) {
+          destroyRetiredTextures(old, { immediate: false, retries: retries - 1, delay });
+        } else {
+          pendingRetiredDestroy.add(old);
+        }
       }
       return;
     }
+    pendingRetiredDestroy.delete(old);
+    try {
+      if (old.sheet && old.sheet !== atlasSheet && old.sheet !== activeAtlasSheet()) {
+        old.sheet.destroy?.(false);
+      }
+    } catch { /* noop */ }
     try {
       if (old.baseTexture && !old.baseTexture.destroyed) {
         old.baseTexture.destroy();
@@ -1987,9 +1450,26 @@ function destroyRetiredTextures(old, { immediate = false, retries = 15, delay = 
         old.top.destroy();
       }
     } catch { /* noop */ }
+    if (old.canvas && old.canvas !== atlasCanvas) {
+      old.canvas.width = 0;
+      old.canvas.height = 0;
+      old.canvas = null;
+    }
+    if (old.topCanvas && old.topCanvas !== topAtlasCanvas) {
+      old.topCanvas.width = 0;
+      old.topCanvas.height = 0;
+      old.topCanvas = null;
+    }
   };
   if (immediate) run();
   else setTimeout(run, delay);
+}
+
+function flushPendingRetiredDestroys() {
+  for (const old of [...pendingRetiredDestroy]) {
+    pendingRetiredDestroy.delete(old);
+    destroyRetiredTextures(old, { immediate: false, retries: 5, delay: 500 });
+  }
 }
 
 /** All cache/loader keys PIXI.Assets may look up for MEGA_SHEET_KEY. */
@@ -2038,6 +1518,18 @@ function installSheetCache(sheet) {
   }
 }
 
+/** Clear all three PIXI v7 global cache layers for a frame key (Assets + Texture + BaseTexture). */
+function clearPixiFrameCache(key) {
+  if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
+  PIXI.Texture.removeFromCache(key);
+  PIXI.BaseTexture.removeFromCache(key);
+}
+
+function setPixiFrameCache(key, tex) {
+  clearPixiFrameCache(key);
+  PIXI.Assets.cache.set(key, tex);
+}
+
 /** Ensure every frame declared on `sheet` has a matching PIXI.Texture in PIXI.Assets.cache. */
 function ensureSheetFramesCached(sheet, bt) {
   const frames = sheet?.data?.frames;
@@ -2048,14 +1540,18 @@ function ensureSheetFramesCached(sheet, bt) {
     if (existing && !existing.destroyed && existing.baseTexture === bt) continue;
     const fr = entry?.frame;
     if (!validRect(fr)) continue;
-    const frameTex = new PIXI.Texture(bt, new PIXI.Rectangle(fr.x, fr.y, fr.w, fr.h));
-    if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
-    PIXI.Texture.removeFromCache(key);
-    PIXI.BaseTexture.removeFromCache(key);
-    PIXI.Assets.cache.set(key, frameTex);
+    setPixiFrameCache(key, new PIXI.Texture(bt, new PIXI.Rectangle(fr.x, fr.y, fr.w, fr.h)));
     repaired = true;
   }
   return repaired;
+}
+
+/** Ratio atlasH / topAtlasH passed as mrTopScaleY so compact top atlases share ring UVs. */
+function computeTopScaleY(mainBT, topBT) {
+  if (!topBT) return 1;
+  const mh = mainBT?.realHeight || mainBT?.height || atlasH || 0;
+  const th = topBT?.realHeight || topBT?.height || topAtlasH || 0;
+  return (mh > 0 && th > 0) ? (mh / th) : 1;
 }
 
 /** Point the renderer-facing caches at the current generation. */
@@ -2065,7 +1561,7 @@ function installGeneration() {
   // / loader.promiseCache during scene & level texture loading) so level
   // transitions hit cache instead of issuing failing 404 fetches.
   installSheetCache(atlasSheet);
-  topLayerClasses?.setTopAtlas(topAtlasBaseTexture);
+  topLayerClasses?.setTopAtlas(topAtlasBaseTexture, computeTopScaleY(atlasBaseTexture, topAtlasBaseTexture));
   pendingGenerationSwap = false;
 }
 
@@ -2134,6 +1630,7 @@ async function rebuildWithNewPlan(reason, { evict = null } = {}) {
     ? new Set([...evict].filter(id => id !== worldConfigId
       && !pendingSheets.has(id)
       && !variantJobs.has(id)
+      && !overlayRetryJobs.has(id)
       && !packHasWearers(id)))
     : null;
   try {
@@ -2145,27 +1642,27 @@ async function rebuildWithNewPlan(reason, { evict = null } = {}) {
   return rebuildAtlas(reason, { evict: exclude });
 }
 
-/** Re-plan, rebuild, retry failed packs and bake whatever tokens still miss. */
-async function replanAndRefresh(reason, { evict = null } = {}) {
+/** Re-plan, rebuild, retry failed packs (when explicitly requested or after capacity freed) and bake what tokens still miss. */
+async function replanAndRefresh(reason, { evict = null, retryFailures = false } = {}) {
   if (!atlasCtx) return false;
-  // Clear previous failures BEFORE planning so the new atlas reserves room
-  // for worn packs that had failed under the old budget.
-  const hadFailed = [...failedSheets.keys()].filter(id => sheetSources.has(id));
-  for (const id of hadFailed) failedSheets.delete(id);
-  if (hadFailed.length) capacityWarned = false;
+  // Only clear failedSheets on explicit retry/replan or when space opened after
+  // capacity exhaustion — normal eviction must not bypass FAILED_RETRY_MS for 404s.
+  const hadCapacityWarn = capacityWarned;
+  if (retryFailures || hadCapacityWarn) {
+    const hadFailed = [...failedSheets.keys()].filter(id => sheetSources.has(id));
+    for (const id of hadFailed) failedSheets.delete(id);
+    if (retryFailures) failedTopImages.clear();
+    if (hadFailed.length || hadCapacityWarn) capacityWarned = false;
+  }
   const rebuilt = await rebuildWithNewPlan(reason, { evict });
-  if (failedSheets.size) await retryFailed({ quiet: true, allowReplan: false });
+  if (retryFailures && failedSheets.size) {
+    await retryFailed({ quiet: true, allowReplan: false });
+  }
   // commitAtlas() already redrew every token; this only bakes what is still
   // missing (including packs that were cleared from failedSheets above) and
   // redraws the tokens that actually got new frames
   for (const t of ringWearers()) scheduleTokenRefresh(t);
   return rebuilt;
-}
-
-/** Re-plan pack scales and rebuild the atlas without a reload. */
-async function replanAndRebuild(reason) {
-  if (!booted || !atlasCtx) return;
-  return replanAndRefresh(reason);
 }
 
 /** True if the given frames fit the atlas' free space at the given scale. */
@@ -2175,12 +1672,16 @@ function packFitsAtlas(cfgId, scale, rects = bakeRects(cfgId)) {
   // current plan already asked for a shadow atlas (`currentPlanNeedTop`) and
   // its canvas creation failed, replanning cannot help — bake the ring without
   // overlays instead of failing the pack.
-  if (topLayerClasses && !topAtlasCtx && !currentPlanNeedTop && hasOverlayRects(rects)) return false;
+  const hasTop = hasOverlayRects(rects);
+  if (topLayerClasses && !topAtlasCtx && !currentPlanNeedTop && hasTop) return false;
+  const topVariants = hasTop ? new Set(rects.filter(r => r.isTop).map(r => r.variant)) : null;
   const st = { ...pack };
   for (const r of mainRects(rects)) {
     const { w, h } = scaledFrameSize(r.data.frame, scale);
     const pos = shelfPlace(st, w, h, atlasW);
     if (pos.x + w > atlasW || pos.y + h > atlasH) return false;
+    // Compact shadow atlas only covers the top `topAtlasH` rows (with SLOT_PAD gutter).
+    if (topAtlasCtx && topVariants?.has(r.key) && pos.y + h + SLOT_PAD > topAtlasH) return false;
   }
   return true;
 }
@@ -2202,29 +1703,99 @@ function frameEntry(slot, dw, dh, extra) {
 
 const META_KEYS = ["ringColor", "backgroundColor", "colorBand", "gridTarget", "ringThickness"];
 
+function sourceImgPath(cfgId) {
+  const src = sheetSources.get(cfgId);
+  if (!src) return null;
+  src.imgPath ??= resolveSheetURL(src.metaImage, src.sheetSrc);
+  return src.imgPath;
+}
+
+async function waitForInFlightUnload(url) {
+  if (!url) return;
+  const pending = inFlightUnloads.get(url);
+  if (pending) await pending;
+}
+
+/** Unload a standalone source image from PIXI.Assets once baked into the atlas. */
+function unloadTextureByPath(path) {
+  if (!path) return;
+  // Keep the world ring's original source texture intact until boot succeeds:
+  // PIXI.Assets.unload() destroys the shared native TokenRing.baseTexture, which
+  // would break fallback native rings if activateFlow() aborts before booting.
+  if (!booted && worldConfigId && path === sourceImgPath(worldConfigId)) return;
+  try {
+    try { foundry.canvas.TextureLoader?.unpinSource?.(path); } catch { /* noop */ }
+    const bust = foundry.utils.getCacheBustURL?.(path);
+    const key = PIXI.Assets.cache.has(path) ? path : (bust && PIXI.Assets.cache.has(bust) ? bust : null);
+    if (key) {
+      const p = Promise.resolve(PIXI.Assets.unload(key)).catch(() => {}).finally(() => {
+        if (inFlightUnloads.get(path) === p) inFlightUnloads.delete(path);
+        if (key !== path && inFlightUnloads.get(key) === p) inFlightUnloads.delete(key);
+      });
+      inFlightUnloads.set(path, p);
+      if (key !== path) inFlightUnloads.set(key, p);
+    }
+  } catch { /* noop */ }
+}
+
+const deferredReleasePacks = new Set(); // packs whose source/top release ran during rebuildInProgress
+
+/** True while an active bake job (or rebuild) still needs an overlay image URL. */
+function isTopUrlInUse(url, excludeCfgId = null) {
+  if (rebuildInProgress) return true;
+  for (const id of [...pendingSheets.keys(), ...variantJobs.keys(), ...overlayRetryJobs.keys(), ...stagedTextures.keys()]) {
+    if (id === excludeCfgId) continue;
+    const src = sheetSources.get(id);
+    if (!src) continue;
+    if (sourceImgPath(id) === url) return true;
+    if (src.rects.some(r => r.isTop && r.imageOverride === url)) return true;
+  }
+  return false;
+}
+
+/** True when a standalone overlay image recently failed and is still inside its retry TTL. */
+function isTopImageFailed(url) {
+  if (!url) return false;
+  const failedAt = failedTopImages.get(url);
+  if (failedAt === undefined) return false;
+  if (Date.now() - failedAt > FAILED_RETRY_MS) {
+    failedTopImages.delete(url);
+    return false;
+  }
+  return true;
+}
+
 /** Overlay art stored in standalone files (`config.overlays[].image`):
- * loaded once per URL, kept for the session (reloaded if Foundry's idle
- * texture sweep destroyed the cached copy). */
+ * loaded on demand for baking and released once no active bake needs it. */
 function loadTopImage(url) {
+  if (isTopImageFailed(url)) return Promise.resolve(null);
   if (resolvedTopImages.has(url) && !textureUsable(resolvedTopImages.get(url))) {
     resolvedTopImages.delete(url);
     topImageCache.delete(url);
   }
   let job = topImageCache.get(url);
   if (!job) {
-    job = (async () => {
+    job = Promise.resolve().then(async () => {
       try {
+        await waitForInFlightUnload(url);
         const tex = await foundry.canvas.loadTexture(url);
+        if (topImageCache.get(url) !== job) {
+          if (textureUsable(tex) && !isTopUrlInUse(url)) unloadTextureByPath(url);
+          return null;
+        }
         if (!textureUsable(tex)) throw new Error("invalid texture");
-        try { foundry.canvas.TextureLoader?.pinSource?.(url); } catch { /* noop */ }
+        failedTopImages.delete(url);
         resolvedTopImages.set(url, tex);
         return tex;
       } catch (e) {
         console.warn(`${MODULE_ID} | top-layer image "${url}" failed to load — overlay skipped`, e);
-        topImageCache.delete(url); // allow a later retry
+        if (topImageCache.get(url) === job) {
+          failedTopImages.set(url, Date.now());
+          topImageCache.delete(url); // allow a later retry after TTL
+        }
         return null;
       }
-    })();
+    });
     topImageCache.set(url, job);
   }
   return job;
@@ -2239,6 +1810,27 @@ async function ensureTopImages(cfgId) {
     .map(r => loadTopImage(r.imageOverride)));
 }
 
+/** Release standalone overlay images referenced by a pack once no active bake needs them. */
+function releasePackTopImages(cfgId) {
+  if (rebuildInProgress) {
+    deferredReleasePacks.add(cfgId);
+    return;
+  }
+  const src = sheetSources.get(cfgId);
+  if (!src) return;
+  const urls = new Set();
+  for (const r of src.rects) {
+    if (r.isTop && r.imageOverride) urls.add(r.imageOverride);
+  }
+  for (const url of urls) {
+    if (isTopUrlInUse(url, cfgId)) continue;
+    if (!booted && worldConfigId && url === sourceImgPath(worldConfigId)) continue;
+    resolvedTopImages.delete(url);
+    topImageCache.delete(url);
+    unloadTextureByPath(url);
+  }
+}
+
 /** Resolved texture for an override image, or null while loading / on failure. */
 function topImageTexture(url) {
   const tex = resolvedTopImages.get(url);
@@ -2246,121 +1838,283 @@ function topImageTexture(url) {
 }
 
 /**
- * Source image of a pack. Reloads it when Foundry's texture cache expired
- * (destroyed) the copy the module held.
+ * Source image of a pack, loaded on demand for baking and released right after
+ * pixels are blitted into the combined atlas (browser HTTP cache keeps re-bakes fast).
  */
 async function loadSourceTexture(cfgId) {
-  const held = materialized.get(cfgId) ?? stagedTextures.get(cfgId);
+  const held = stagedTextures.get(cfgId);
   if (textureUsable(held)) return held;
-  const src = sheetSources.get(cfgId);
-  if (!src) throw new Error(`pack "${cfgId}" is not indexed`);
-  src.imgPath ??= resolveSheetURL(src.metaImage, src.sheetSrc);
-  const tex = await foundry.canvas.loadTexture(src.imgPath);
-  if (!textureUsable(tex)) throw new Error(`image load failed: ${src.imgPath}`);
-  // The world default pack is never evicted, so pin its source image against
-  // Foundry's idle texture cache sweep to avoid redundant re-fetches on rebuilds
-  if (cfgId === worldConfigId) {
-    try { foundry.canvas.TextureLoader?.pinSource?.(src.imgPath); } catch { /* noop */ }
-  }
-  if (materialized.has(cfgId)) materialized.set(cfgId, tex);
+  const path = sourceImgPath(cfgId);
+  if (!path) throw new Error(`pack "${cfgId}" is not indexed`);
+  await waitForInFlightUnload(path);
+  const tex = await foundry.canvas.loadTexture(path);
+  if (!textureUsable(tex)) throw new Error(`image load failed: ${path}`);
   if (stagedTextures.has(cfgId)) stagedTextures.set(cfgId, tex);
   return tex;
 }
 
-/** Free a pack's source image once no other baked or pending pack shares it. */
+/** Free a pack's source image once no active bake job shares it. */
 function releaseSourceTexture(cfgId) {
-  const path = sheetSources.get(cfgId)?.imgPath;
-  if (!path) return;
-  for (const id of [...materialized.keys(), ...pendingSheets.keys(), ...stagedTextures.keys()]) {
-    if (id !== cfgId && sheetSources.get(id)?.imgPath === path) return;
+  // Keep the world ring's original source texture intact until boot succeeds:
+  // PIXI.Assets.unload() destroys the shared native TokenRing.baseTexture, which
+  // would break fallback native rings if activateFlow() aborts before booting.
+  if (!booted && cfgId === worldConfigId) return;
+  if (rebuildInProgress) {
+    deferredReleasePacks.add(cfgId);
+    return;
   }
-  try {
-    const bust = foundry.utils.getCacheBustURL?.(path);
-    const key = PIXI.Assets.cache.has(path) ? path : (bust && PIXI.Assets.cache.has(bust) ? bust : null);
-    if (key) Promise.resolve(PIXI.Assets.unload(key)).catch(() => {});
-  } catch { /* noop */ }
+  const path = sourceImgPath(cfgId);
+  if (!path) return;
+  for (const id of [...pendingSheets.keys(), ...variantJobs.keys(), ...overlayRetryJobs.keys(), ...stagedTextures.keys()]) {
+    if (id !== cfgId && sourceImgPath(id) === path) return;
+  }
+  if (resolvedTopImages.has(path) || topImageCache.has(path)) {
+    if (isTopUrlInUse(path, cfgId)) return;
+    resolvedTopImages.delete(path);
+    topImageCache.delete(path);
+  }
+  unloadTextureByPath(path);
 }
 
-/**
- * Draw a pack's given frames into the atlas and register their textures.
- * The pack bakes atomically: every slot is planned first, and when one does
- * not fit nothing is drawn or registered. append=true adds slots to the
- * pack's existing ones (variant top-up) instead of replacing them; with no
- * rects this is a successful no-op (a pack nobody currently wears bakes
- * nothing).
- */
-function bakeSheetPixels(cfgId, tex, rects, { append = false, defer = false } = {}) {
-  const src = sheetSources.get(cfgId);
-  if (!src || !atlasCtx || !textureUsable(tex)) return false;
-  const scale = packScale(cfgId);
-
-  // Plan every main-atlas slot first
-  const st = { ...pack };
-  const planned = [];
-  for (const r of mainRects(rects)) {
-    const { w, h } = scaledFrameSize(r.data.frame, scale);
-    const pos = shelfPlace(st, w, h, atlasW);
-    if (pos.x + w > atlasW || pos.y + h > atlasH) {
-      warnCapacityOnce();
-      return false;
-    }
-    planned.push({ r, x: pos.x, y: pos.y, w, h });
+function registerAtlasSlot(r, x, y, dw, dh, defer) {
+  const extra = Object.fromEntries(Object.entries(r.data).filter(([k]) => META_KEYS.includes(k)));
+  atlasSheet.data.frames[r.key] = frameEntry({ x, y }, dw, dh, extra);
+  const frameTex = new PIXI.Texture(atlasBaseTexture, new PIXI.Rectangle(x, y, dw, dh));
+  if (defer) {
+    // Mid-rebuild: keep the previous generation's cache entries alive so
+    // live draws keep rendering the old rings; commitAtlas() swaps them
+    deferredFrameTextures.set(r.key, frameTex);
+  } else {
+    setPixiFrameCache(r.key, frameTex);
   }
-  Object.assign(pack, st);
+}
 
-  const source = tex.baseTexture.resource.source;
-  const slots = [];
-  for (const { r, x, y, w: dw, h: dh } of planned) {
-    const fr = r.data.frame;
-    atlasCtx.drawImage(source, fr.x, fr.y, fr.w, fr.h, x, y, dw, dh);
-    const extra = Object.fromEntries(Object.entries(r.data).filter(([k]) => META_KEYS.includes(k)));
-    atlasSheet.data.frames[r.key] = frameEntry({ x, y }, dw, dh, extra);
-    const frameTex = new PIXI.Texture(atlasBaseTexture, new PIXI.Rectangle(x, y, dw, dh));
-    if (defer) {
-      // Mid-rebuild: keep the previous generation's cache entries alive so
-      // live draws keep rendering the old rings; commitAtlas() swaps them
-      deferredFrameTextures.set(r.key, frameTex);
-    } else {
-      // PIXI v7: Assets.cache has no `delete` (only `remove`), and `remove`
-      // clears just the Assets-level maps — Texture/BaseTexture also keep
-      // global id entries that `set` would warn over on every re-bake. Clear
-      // all three layers first; each call is a no-op when the id is absent.
-      if (PIXI.Assets.cache.has(r.key)) PIXI.Assets.cache.remove(r.key);
-      PIXI.Texture.removeFromCache(r.key);
-      PIXI.BaseTexture.removeFromCache(r.key);
-      PIXI.Assets.cache.set(r.key, frameTex);
-    }
-    slots.push({ key: r.key, x, y, w: dw, h: dh });
-  }
-
+function recordPackSlots(cfgId, slots, { append = false, defer = false } = {}) {
   if (defer) pendingSlots.set(cfgId, append ? [...(pendingSlots.get(cfgId) ?? []), ...slots] : slots);
   else {
     sheetSlots.set(cfgId, append ? [...(sheetSlots.get(cfgId) ?? []), ...slots] : slots);
     bakedVariantsCache.delete(cfgId);
   }
+}
 
-  // Top-layer frames go to the shadow atlas only, at the SAME rect as their
-  // ring frame — the shader samples it with the ring's own UVs, so the base
-  // frame's slot must already be known (hence after the main loop). Scaled
-  // to the base slot's on-atlas size; overlay and ring art share the same
-  // authored frame size.
+/**
+ * Core atomic slot-packer and blitter shared by spritesheet bakes, retired-atlas
+ * blits, and pre-cropped strip bakes. All main and top-layer inputs are validated
+ * before mutating the shelf cursor or drawing any pixels.
+ *  - `resolveMain(r, dw, dh)` -> `{ src, sx, sy, sw, sh }` or null (abort)
+ *  - `resolveTop(r, slot)` -> `{ src, sx, sy, sw, sh }`, null (skip overlay), or false (abort)
+ */
+function bakePlannedRects(cfgId, rects, resolveMain, resolveTop, {
+  append = false,
+  defer = false,
+  warnOnOverflow = true,
+  plannedRects: planRects = null
+} = {}) {
+  if (!atlasCtx) return false;
+  const scale = packScale(cfgId);
+  const mRects = mainRects(rects);
+  if (!mRects.length) return true;
+
+  const st = { ...pack };
+  const planned = [];
+  const mByKey = planRects ? new Map(mRects.map(r => [r.key, r])) : null;
+  const layoutRects = planRects ? mainRects(planRects) : mRects;
+  for (const lr of layoutRects) {
+    const { w, h } = scaledFrameSize(lr.data.frame, scale);
+    const activeR = mByKey ? mByKey.get(lr.key) : lr;
+    if (!activeR) {
+      // Reserve shelf slot for a dropped planned variant so subsequent packs
+      // keep their exact simulated coordinates (shelf packing is non-monotonic).
+      shelfPlace(st, w, h, atlasW);
+      continue;
+    }
+    const srcRect = resolveMain(activeR, w, h);
+    if (!srcRect) return false;
+    const pos = shelfPlace(st, w, h, atlasW);
+    if (pos.x + w > atlasW || pos.y + h > atlasH) {
+      if (warnOnOverflow) warnCapacityOnce();
+      return false;
+    }
+    planned.push({ r: activeR, srcRect, x: pos.x, y: pos.y, w, h });
+  }
+
+  const plannedTop = [];
   if (topAtlasCtx) {
-    const allSlots = defer ? (pendingSlots.get(cfgId) ?? slots) : (sheetSlots.get(cfgId) ?? slots);
+    const existingSlots = defer ? (pendingSlots.get(cfgId) ?? []) : (sheetSlots.get(cfgId) ?? []);
     for (const r of rects) {
       if (!r.isTop) continue;
-      const slot = slots.find(s => s.key === r.variant) ?? allSlots.find(s => s.key === r.variant);
-      if (!slot) continue;
-      const overlayTex = r.imageOverride ? topImageTexture(r.imageOverride) : null;
-      // No fallback to the sheet texture here: with an override missing
-      // (still loading / failed), the ring frame's rect would sample wrong
-      // pixels — render no overlay instead.
-      if (r.imageOverride && !overlayTex) continue;
-      const rectSource = (overlayTex ?? tex).baseTexture.resource.source;
-      const fr = r.data.frame;
-      topAtlasCtx.drawImage(rectSource, fr.x, fr.y, fr.w, fr.h, slot.x, slot.y, slot.w, slot.h);
+      const slot = planned.find(p => p.r.key === r.variant) ?? existingSlots.find(s => s.key === r.variant);
+      const topRect = resolveTop(r, slot);
+      if (topRect === false) return false;
+      if (!topRect || !slot) continue;
+      if (slot.y + slot.h > topAtlasCanvas.height) {
+        if (warnOnOverflow) warnCapacityOnce();
+        return false;
+      }
+      plannedTop.push({ variant: r.variant, topRect, slot });
+    }
+  }
+
+  Object.assign(pack, st);
+  const slots = [];
+  for (const { r, srcRect, x, y, w: dw, h: dh } of planned) {
+    atlasCtx.drawImage(srcRect.src, srcRect.sx, srcRect.sy, srcRect.sw, srcRect.sh, x, y, dw, dh);
+    registerAtlasSlot(r, x, y, dw, dh, defer);
+    slots.push({ key: r.key, x, y, w: dw, h: dh });
+  }
+  recordPackSlots(cfgId, slots, { append, defer });
+
+  if (plannedTop.length) {
+    const topSet = defer ? pendingTopVariants : bakedTopVariants;
+    for (const { variant, topRect, slot } of plannedTop) {
+      topAtlasCtx.drawImage(topRect.src, topRect.sx, topRect.sy, topRect.sw, topRect.sh,
+        slot.x, slot.y, slot.w, slot.h);
+      topSet.add(variant);
     }
   }
   return true;
+}
+
+/** Draw a pack's given frames from its full spritesheet texture into the atlas. */
+function bakeSheetPixels(cfgId, tex, rects, { append = false, defer = false, plannedRects: planRects = null } = {}) {
+  if (!sheetSources.get(cfgId) || !textureUsable(tex)) return false;
+  const source = tex.baseTexture.resource.source;
+  return bakePlannedRects(
+    cfgId,
+    rects,
+    (r) => {
+      const fr = r.data.frame;
+      return { src: source, sx: fr.x, sy: fr.y, sw: fr.w, sh: fr.h };
+    },
+    (r) => {
+      const overlayTex = r.imageOverride ? topImageTexture(r.imageOverride) : null;
+      if (r.imageOverride && !overlayTex) return null;
+      const fr = r.data.frame;
+      return { src: (overlayTex ?? tex).baseTexture.resource.source, sx: fr.x, sy: fr.y, sw: fr.w, sh: fr.h };
+    },
+    { append, defer, plannedRects: planRects }
+  );
+}
+
+/**
+ * Fast rebuild path: copy an already-baked pack's pixels straight from
+ * `retiredAtlas.canvas` (and `retiredAtlas.topCanvas`) in ~0.1ms without
+ * re-decoding its spritesheet. Refuses on missing frames, upscaling, or missing overlays.
+ */
+function blitPackFromRetired(cfgId, rects, { defer = false, plannedRects: planRects = null } = {}) {
+  if (!retiredAtlas?.canvas || !mainRects(rects).length) return false;
+  const oldSlots = retiredAtlas.slots?.get(cfgId);
+  if (!oldSlots?.length) return false;
+  const oldByKey = new Map(oldSlots.map(s => [s.key, s]));
+
+  return bakePlannedRects(
+    cfgId,
+    rects,
+    (r, dw, dh) => {
+      const old = oldByKey.get(r.key);
+      if (!old || old.w < dw || old.h < dh) return null;
+      return { src: retiredAtlas.canvas, sx: old.x, sy: old.y, sw: old.w, sh: old.h };
+    },
+    (r, slot) => {
+      if (!retiredAtlas.topCanvas) return false;
+      if (!retiredAtlas.bakedTopVariants?.has(r.variant)) {
+        // Standalone overlay image still inside its failure TTL: keep skipping it
+        // during unrelated rebuilds instead of forcing a full-sheet re-decode.
+        return (r.imageOverride && isTopImageFailed(r.imageOverride)) ? null : false;
+      }
+      const oldTop = oldByKey.get(r.variant);
+      if (!oldTop || oldTop.y + oldTop.h > retiredAtlas.topCanvas.height) return false;
+      if (!slot || slot.y + slot.h > topAtlasCanvas.height) return false;
+      return { src: retiredAtlas.topCanvas, sx: oldTop.x, sy: oldTop.y, sw: oldTop.w, sh: oldTop.h };
+    },
+    { append: false, defer, warnOnOverflow: false, plannedRects: planRects }
+  );
+}
+
+/** Build the deterministic ring-cache key for one size variant of a pack. */
+function variantCacheKeyFor(cfgId, variantKey) {
+  const src = sheetSources.get(cfgId);
+  if (!src || !variantKey) return null;
+  const imgUrl = sourceImgPath(cfgId);
+  return buildVariantCacheKey(cfgId, variantKey, imgUrl, src.rects);
+}
+
+/** Save a pack's med-size variant strip into the background IndexedDB cache. */
+function cachePackMedStripFromImages(cfgId, mainSource, topSourceLookup = null) {
+  const src = sheetSources.get(cfgId);
+  if (!src || !mainSource) return false;
+  const medVariant = resolveVariantKey(cfgId, 1);
+  if (!medVariant) return false;
+  const cacheKey = variantCacheKeyFor(cfgId, medVariant);
+  if (!cacheKey) return false;
+  const vRects = src.rects.filter(r => r.variant === medVariant);
+  return cacheVariantStripFromSources(cacheKey, vRects, mainSource, topSourceLookup);
+}
+
+/** Save a pack's med-size variant strip from already-loaded PIXI textures. */
+function cachePackMedStripFromTextures(cfgId, tex) {
+  if (!textureUsable(tex)) return false;
+  const mainSource = tex.baseTexture?.resource?.source;
+  if (!mainSource) return false;
+  return cachePackMedStripFromImages(cfgId, mainSource, (r) => {
+    const ov = r.imageOverride ? topImageTexture(r.imageOverride) : null;
+    return ov?.baseTexture?.resource?.source ?? null;
+  });
+}
+
+/**
+ * Attempt to load pre-cropped lossless PNG strips for every size variant in
+ * `rects`. Returns null on any miss (or oversized gargantuan variant) so
+ * callers seamlessly fall back to loading the full spritesheet.
+ */
+async function loadCachedStripsForRects(cfgId, rects) {
+  if (!rects?.length) return null;
+  const variants = [...new Set(rects.map(r => r.variant).filter(Boolean))];
+  if (!variants.length) return null;
+
+  const keyed = [];
+  for (const v of variants) {
+    const key = variantCacheKeyFor(cfgId, v);
+    if (!key) return null;
+    keyed.push({ variant: v, key });
+  }
+
+  const loaded = await Promise.all(keyed.map(k => takeCachedVariantStrip(k.key)));
+  const stripsByVariant = new Map();
+  let allHit = true;
+  for (let i = 0; i < keyed.length; i++) {
+    if (loaded[i]) stripsByVariant.set(keyed[i].variant, loaded[i]);
+    else allHit = false;
+  }
+  const closeAll = () => {
+    for (const s of stripsByVariant.values()) s?.close?.();
+    stripsByVariant.clear();
+  };
+  if (!allHit) {
+    closeAll();
+    return null;
+  }
+  return { stripsByVariant, closeAll };
+}
+
+/** Draw a pack's frames into the atlas from pre-cropped variant strip bitmaps (ring-cache.mjs). */
+function bakeSheetPixelsFromStrips(cfgId, stripsByVariant, rects, { append = false, defer = false, plannedRects: planRects = null } = {}) {
+  if (!stripsByVariant?.size || !mainRects(rects).length) return false;
+  return bakePlannedRects(
+    cfgId,
+    rects,
+    (r) => {
+      const strip = stripsByVariant.get(r.variant);
+      const sl = strip?.slots?.[r.key];
+      return (strip?.source && sl) ? { src: strip.source, sx: sl.x, sy: sl.y, sw: sl.w, sh: sl.h } : null;
+    },
+    (r) => {
+      const strip = stripsByVariant.get(r.variant);
+      const sl = strip?.slots?.[`top:${r.variant}`];
+      return (strip?.source && sl) ? { src: strip.source, sx: sl.x, sy: sl.y, sw: sl.w, sh: sl.h } : false;
+    },
+    { append, defer, warnOnOverflow: false, plannedRects: planRects }
+  );
 }
 
 /**
@@ -2383,10 +2137,7 @@ function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null,
     pendingGenerationSwap = false;
   }
   for (const [key, tex] of deferredFrameTextures) {
-    if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
-    PIXI.Texture.removeFromCache(key);
-    PIXI.BaseTexture.removeFromCache(key);
-    PIXI.Assets.cache.set(key, tex);
+    setPixiFrameCache(key, tex);
   }
   atlasBaseTexture.update();
   topAtlasBaseTexture?.update();
@@ -2399,16 +2150,13 @@ function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null,
     if (old) {
       const oldFrames = old.sheet?.data?.frames ?? {};
       for (const key of deferredKeys) {
-        if (oldFrames[key]) continue;
-        if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
-        PIXI.Texture.removeFromCache(key);
-        PIXI.BaseTexture.removeFromCache(key);
+        if (!oldFrames[key]) clearPixiFrameCache(key);
       }
       installSheetCache(old.sheet);
       ensureSheetFramesCached(old.sheet, old.baseTexture);
       pendingGenerationSwap = true;
       const unused = rollbackUncommittedAtlas({ destroy: false });
-      topLayerClasses?.setTopAtlas(topAtlasBaseTexture);
+      topLayerClasses?.setTopAtlas(topAtlasBaseTexture, computeTopScaleY(atlasBaseTexture, topAtlasBaseTexture));
       const TokenRing = foundry.canvas?.placeables?.tokens?.TokenRing;
       const oldFrameKeys = Object.keys(atlasSheet?.data?.frames ?? {});
       const tData = TokenRing?.texturesData;
@@ -2419,14 +2167,16 @@ function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null,
       }
       if (unused) destroyRetiredTextures(unused, { immediate: true });
     } else {
+      for (const key of deferredKeys) clearPixiFrameCache(key);
       deferredFrameTextures.clear();
       pendingSlots.clear();
+      pendingTopVariants.clear();
       pendingScaleReport = null;
     }
     return false;
   }
 
-  topLayerClasses?.setTopAtlas(topAtlasBaseTexture);
+  topLayerClasses?.setTopAtlas(topAtlasBaseTexture, computeTopScaleY(atlasBaseTexture, topAtlasBaseTexture));
   flushReportedScales(pendingScaleReport);
   pendingScaleReport = null;
   deferredFrameTextures.clear();
@@ -2434,20 +2184,21 @@ function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null,
   // size variants no token resolves to) — drop their stale cache entries
   for (const keys of sheetFrameIds.values()) {
     for (const key of keys) {
-      if (atlasSheet.data.frames[key]) continue;
-      if (PIXI.Assets.cache.has(key)) PIXI.Assets.cache.remove(key);
-      PIXI.Texture.removeFromCache(key);
-      PIXI.BaseTexture.removeFromCache(key);
+      if (!atlasSheet.data.frames[key]) clearPixiFrameCache(key);
     }
   }
   sheetSlots.clear();
   bakedVariantsCache.clear();
   for (const [cfgId, slots] of pendingSlots) sheetSlots.set(cfgId, slots);
   pendingSlots.clear();
+  bakedTopVariants.clear();
+  for (const k of pendingTopVariants) bakedTopVariants.add(k);
+  pendingTopVariants.clear();
 
   if (newlyBaked) {
-    for (const [cfgId, tex] of newlyBaked) {
-      materialized.set(cfgId, tex);
+    for (const cfgId of newlyBaked) {
+      materialized.add(cfgId);
+      failedSheets.delete(cfgId);
       stagedTextures.delete(cfgId);
       lastUsed.set(cfgId, Date.now());
       warnedNoWearers.delete(cfgId);
@@ -2455,7 +2206,12 @@ function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null,
     }
   }
   if (unstage) {
-    for (const cfgId of unstage) stagedTextures.delete(cfgId);
+    for (const cfgId of unstage) {
+      stagedTextures.delete(cfgId);
+      stagedStrips.delete(cfgId);
+      scaleAssignments.delete(cfgId);
+      appliedScaleCaps.delete(cfgId);
+    }
   }
   if (fail) {
     for (const cfgId of fail) markFailed(cfgId);
@@ -2464,6 +2220,8 @@ function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null,
     for (const cfgId of finalizeUnload) {
       materialized.delete(cfgId);
       stagedTextures.delete(cfgId);
+      stagedStrips.delete(cfgId);
+      scaleAssignments.delete(cfgId);
       appliedScaleCaps.delete(cfgId);
       reportedScales.delete(cfgId);
       lastUsed.delete(cfgId);
@@ -2471,7 +2229,6 @@ function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null,
       bakedVariantsCache.delete(cfgId);
       pendingSlots.delete(cfgId);
     }
-    for (const cfgId of finalizeUnload) releaseSourceTexture(cfgId);
   }
 
   // New atlas generation: every existing ring mesh must redraw or it keeps
@@ -2493,18 +2250,82 @@ function commitAtlas({ finalizeUnload = null, newlyBaked = null, unstage = null,
  * @returns {Promise<boolean|"deferred">} bake()'s result, "deferred" when no
  *   frames are needed (anymore), false when the pack does not fit
  */
-async function bakeWhenRoom(cfgId, getRects, bake, { allowReplan = true, reason = "" } = {}) {
+async function bakeWhenRoom(cfgId, getRects, bake, { allowReplan = true, reason = "", warnOnFail = true } = {}) {
   for (let attempt = 0; attempt < 3; attempt++) {
     while (rebuildInProgress) await rebuildPromise;
     // ---- synchronous from here until the next await ----
+    if (isFailed(cfgId)) return false;
     const rects = getRects();
     if (!rects.length) return "deferred";
     if (packFitsAtlas(cfgId, packScale(cfgId), rects)) return bake(rects);
     if (!allowReplan) break;
     await rebuildWithNewPlan(reason || `make room for "${cfgId}"`);
   }
-  warnCapacityOnce();
+  if (warnOnFail) warnCapacityOnce();
   return false;
+}
+
+/**
+ * Bake frames for `cfgId`, trying the lossless IndexedDB/hover strip cache first
+ * and falling back to loading the full spritesheet on miss or newly arrived variants.
+ */
+async function bakeWithStripFallback(cfgId, initialRects, {
+  getRects,
+  appendMode = false,
+  markMaterialized = false,
+  allowReplan = true,
+  reason = ""
+} = {}) {
+  const cachedStrips = await loadCachedStripsForRects(cfgId, initialRects);
+  let result;
+  let stripMiss = false;
+  try {
+    if (cachedStrips) {
+      stagedStrips.set(cfgId, cachedStrips);
+      result = await bakeWhenRoom(cfgId, getRects, (rects) => {
+        const append = appendMode || materialized.has(cfgId);
+        if (!bakeSheetPixelsFromStrips(cfgId, cachedStrips.stripsByVariant, rects, { append })) {
+          stripMiss = true;
+          return false;
+        }
+        if (markMaterialized) {
+          materialized.add(cfgId);
+          failedSheets.delete(cfgId);
+          if (!appliedScaleCaps.has(cfgId)) appliedScaleCaps.set(cfgId, packScaleCap(cfgId));
+        }
+        return true;
+      }, { allowReplan, reason, warnOnFail: false });
+      stagedStrips.delete(cfgId);
+    }
+
+    if (!cachedStrips || stripMiss) {
+      const [tex] = await Promise.all([loadSourceTexture(cfgId), ensureTopImages(cfgId)]);
+      stagedTextures.set(cfgId, tex);
+      result = await bakeWhenRoom(cfgId, getRects, (rects) => {
+        const append = appendMode || materialized.has(cfgId);
+        if (!bakeSheetPixels(cfgId, tex, rects, { append })) return false;
+        if (markMaterialized) {
+          materialized.add(cfgId);
+          failedSheets.delete(cfgId);
+          stagedTextures.delete(cfgId);
+          if (!appliedScaleCaps.has(cfgId)) appliedScaleCaps.set(cfgId, packScaleCap(cfgId));
+        }
+        return true;
+      }, { allowReplan, reason });
+      cachePackMedStripFromTextures(cfgId, tex);
+      stagedTextures.delete(cfgId);
+    }
+  } finally {
+    stagedStrips.delete(cfgId);
+    cachedStrips?.closeAll?.();
+  }
+  return result;
+}
+
+function updateLiveAtlasTextures() {
+  if (pendingGenerationSwap) return;
+  activeAtlasBaseTexture()?.update();
+  activeTopAtlasBaseTexture()?.update();
 }
 
 async function materializeSheet(cfgId, { allowReplan = true } = {}) {
@@ -2512,85 +2333,64 @@ async function materializeSheet(cfgId, { allowReplan = true } = {}) {
   if (isFailed(cfgId)) return false;
   if (pendingSheets.has(cfgId)) return pendingSheets.get(cfgId);
 
-  const job = (async () => {
-    const src = sheetSources.get(cfgId);
-    if (!src || !atlasCtx) {
-      console.warn(`${MODULE_ID} | cannot bake "${cfgId}": ${!src ? "pack is not indexed (its sheet failed to load at startup)" : "atlas is not created yet"}`);
-      markFailed(cfgId);
-      return false;
-    }
-    try {
-      // Usage-based budget: only the size variants placed tokens (and open
-      // token-config previews) actually use are planned and baked. A pack
-      // nobody wears bakes nothing — and must NOT be marked materialized:
-      // an "empty baked" pack would make every draw re-request it, each
-      // request "succeeding" and triggering another redraw — an endless
-      // chain that keeps the token hidden until its pack is truly baked.
-      // Returns the string "deferred" here (not true) so callers can tell
-      // "nothing baked yet" apart from success and skip their redraws.
-      if (!bakeRects(cfgId).length) {
-        if (!warnedNoWearers.has(cfgId)) {
-          warnedNoWearers.add(cfgId);
-          console.log(`${MODULE_ID} | "${cfgId}" has no wearers yet — bake deferred until a token (or open preview) wears it`);
-        }
-        return "deferred";
-      }
+  const src = sheetSources.get(cfgId);
+  if (!src || !atlasCtx) {
+    console.warn(`${MODULE_ID} | cannot bake "${cfgId}": ${!src ? "pack is not indexed (its sheet failed to load at startup)" : "atlas is not created yet"}`);
+    markFailed(cfgId);
+    return false;
+  }
 
-      const tex = await loadSourceTexture(cfgId);
-      await ensureTopImages(cfgId);
-      stagedTextures.set(cfgId, tex);
-      // If the newly worn pack doesn't fit the current atlas, degrade
-      // everyone just enough to make room for it (the plan includes packs
-      // that are pending, like this one, and rebuildAtlas bakes staged packs
-      // directly in plannedOrder so concurrent wakeups cannot fragment rows)
-      const result = await bakeWhenRoom(cfgId,
-        () => (materialized.has(cfgId) ? missingRects(cfgId) : bakeRects(cfgId)),
-        rects => {
-          const appending = materialized.has(cfgId);
-          if (!bakeSheetPixels(cfgId, tex, rects, { append: appending })) return false;
-          materialized.set(cfgId, tex);
-          stagedTextures.delete(cfgId);
-          if (!appliedScaleCaps.has(cfgId)) appliedScaleCaps.set(cfgId, packScaleCap(cfgId));
-          return true;
-        },
-        { allowReplan, reason: `make room for "${cfgId}"` });
+  const initialRects = bakeRects(cfgId);
+  if (!initialRects.length) {
+    if (!warnedNoWearers.has(cfgId)) {
+      warnedNoWearers.add(cfgId);
+      console.log(`${MODULE_ID} | "${cfgId}" has no wearers yet — bake deferred until a token (or open preview) wears it`);
+    }
+    return "deferred";
+  }
+
+  // Defer job start by one microtask so `pendingSheets.set(cfgId, job)` is
+  // always committed before `finally` can run (prevents a synchronous return or
+  // throw from stranding `cfgId` in `pendingSheets` forever).
+  const job = Promise.resolve().then(async () => {
+    try {
+      const result = await bakeWithStripFallback(cfgId, initialRects, {
+        getRects: () => (materialized.has(cfgId) ? missingRects(cfgId) : bakeRects(cfgId)),
+        markMaterialized: true,
+        allowReplan,
+        reason: `make room for "${cfgId}"`
+      });
       if (result === "deferred") {
         if (materialized.has(cfgId) && !missingRects(cfgId).length) {
+          failedSheets.delete(cfgId);
           stagedTextures.delete(cfgId);
-          pendingSheets.delete(cfgId);
+          if (pendingSheets.get(cfgId) === job) pendingSheets.delete(cfgId);
           warnedNoWearers.delete(cfgId);
-          if (booted && cfgId !== worldConfigId && !packHasWearers(cfgId)) {
-            scheduleEviction("wearer left during bake");
-          }
           console.log(`${MODULE_ID} | baked ring sheet "${cfgId}" (${sheetSlots.get(cfgId)?.length ?? 0} frames)`);
           return true;
         }
         stagedTextures.delete(cfgId);
-        pendingSheets.delete(cfgId);
-        releaseSourceTexture(cfgId);
+        if (pendingSheets.get(cfgId) === job) pendingSheets.delete(cfgId);
         return "deferred";
       }
       if (result !== true) {
         stagedTextures.delete(cfgId);
-        pendingSheets.delete(cfgId);
-        releaseSourceTexture(cfgId);
+        if (pendingSheets.get(cfgId) === job) pendingSheets.delete(cfgId);
+        if (materialized.has(cfgId)) return true;
         markFailed(cfgId);
         return false;
       }
 
+      failedSheets.delete(cfgId);
       stagedTextures.delete(cfgId);
-      pendingSheets.delete(cfgId);
+      if (pendingSheets.get(cfgId) === job) pendingSheets.delete(cfgId);
       lastUsed.set(cfgId, Date.now());
-      atlasBaseTexture.update();
-      topAtlasBaseTexture?.update();
+      updateLiveAtlasTextures();
       if (booted) {
         refreshUVs();
         // Frames just landed: every placed wearer that drew against the
         // world default while this bake was in flight must redraw onto them
         refreshPackWearers(cfgId);
-        if (cfgId !== worldConfigId && !packHasWearers(cfgId)) {
-          scheduleEviction("wearer left during bake");
-        }
       }
       warnedNoWearers.delete(cfgId);
       console.log(`${MODULE_ID} | baked ring sheet "${cfgId}" (${sheetSlots.get(cfgId)?.length ?? 0} frames)`);
@@ -2598,15 +2398,25 @@ async function materializeSheet(cfgId, { allowReplan = true } = {}) {
     } catch (e) {
       console.warn(`${MODULE_ID} | failed to bake ring sheet "${cfgId}"`, e);
       stagedTextures.delete(cfgId);
-      pendingSheets.delete(cfgId);
-      releaseSourceTexture(cfgId);
+      if (pendingSheets.get(cfgId) === job) pendingSheets.delete(cfgId);
+      if (materialized.has(cfgId)) return true;
       markFailed(cfgId);
       return false;
     } finally {
       stagedTextures.delete(cfgId);
-      pendingSheets.delete(cfgId);
+      if (pendingSheets.get(cfgId) === job) pendingSheets.delete(cfgId);
+      if (!variantJobs.has(cfgId) && !overlayRetryJobs.has(cfgId)) {
+        releasePackTopImages(cfgId);
+        releaseSourceTexture(cfgId);
+        if (booted && ((cfgId !== worldConfigId && (!packHasWearers(cfgId) || isFailed(cfgId))
+          && (materialized.has(cfgId) || plannedOrder.includes(cfgId)))
+          || (appliedScaleCaps.has(cfgId) && appliedScaleCaps.get(cfgId) > packScaleCap(cfgId) + 1e-6)
+          || hasUnusedVariants(cfgId))) {
+          scheduleEviction("wearer left during bake");
+        }
+      }
     }
-  })();
+  });
 
   pendingSheets.set(cfgId, job);
   return job;
@@ -2645,12 +2455,12 @@ async function ensureVariantsFor(cfgId) {
     && !missingRects(cfgId).length) {
     return "noop";
   }
-  const job = (async () => {
+  const job = Promise.resolve().then(async () => {
     let bakedAny = false;
     for (let pass = 0; pass < 3; pass++) {
       await waitForIdleAtlas();
       if (!materialized.has(cfgId)) {
-        variantJobs.delete(cfgId);
+        if (variantJobs.get(cfgId) === job) variantJobs.delete(cfgId);
         return materializeSheet(cfgId); // evicted meanwhile
       }
       // A larger token arrived: the pack's density cap rose above what the
@@ -2659,7 +2469,8 @@ async function ensureVariantsFor(cfgId) {
       // scale) so budget degradation below the cap can't loop the rebuild.
       const capNow = packScaleCap(cfgId);
       if (capNow > (appliedScaleCaps.get(cfgId) ?? 1) + 1e-6) {
-        await rebuildWithNewPlan(`higher resolution needed for "${cfgId}"`);
+        const rebuilt = await rebuildWithNewPlan(`higher resolution needed for "${cfgId}"`);
+        if (!rebuilt) return false;
         bakedAny = true;
         if (!materialized.has(cfgId)) continue;
         if (packScaleCap(cfgId) <= (appliedScaleCaps.get(cfgId) ?? 1) + 1e-6
@@ -2668,13 +2479,13 @@ async function ensureVariantsFor(cfgId) {
         }
         continue;
       }
-      if (!missingRects(cfgId).length) return bakedAny ? true : "noop";
-      const tex = await loadSourceTexture(cfgId);
-      await ensureTopImages(cfgId);
-      const result = await bakeWhenRoom(cfgId,
-        () => (materialized.has(cfgId) ? missingRects(cfgId) : []),
-        rects => bakeSheetPixels(cfgId, tex, rects, { append: true }),
-        { reason: `make room for new ring size on "${cfgId}"` });
+      const needRects = missingRects(cfgId);
+      if (!needRects.length) return bakedAny ? true : "noop";
+      const result = await bakeWithStripFallback(cfgId, needRects, {
+        getRects: () => (materialized.has(cfgId) ? missingRects(cfgId) : []),
+        appendMode: true,
+        reason: `make room for new ring size on "${cfgId}"`
+      });
       if (result === "deferred") {
         // A re-plan baked the variant as part of the rebuild, or it is no
         // longer needed — check if newer demand arrived meanwhile
@@ -2687,8 +2498,7 @@ async function ensureVariantsFor(cfgId) {
       }
       if (result !== true) return false;
       bakedAny = true;
-      atlasBaseTexture.update();
-      topAtlasBaseTexture?.update();
+      updateLiveAtlasTextures();
       refreshUVs();
       refreshPackWearers(cfgId);
       console.log(`${MODULE_ID} | baked new ring frame(s) for "${cfgId}"`);
@@ -2698,10 +2508,22 @@ async function ensureVariantsFor(cfgId) {
       }
     }
     return !missingRects(cfgId).length;
-  })().catch(e => {
+  }).catch(e => {
     console.warn(`${MODULE_ID} | failed to bake new ring size for "${cfgId}"`, e);
     return false;
-  }).finally(() => variantJobs.delete(cfgId));
+  }).finally(() => {
+    if (variantJobs.get(cfgId) === job) variantJobs.delete(cfgId);
+    if (!pendingSheets.has(cfgId)) stagedTextures.delete(cfgId);
+    if (!pendingSheets.has(cfgId) && !overlayRetryJobs.has(cfgId)) {
+      releasePackTopImages(cfgId);
+      releaseSourceTexture(cfgId);
+      if (booted && ((cfgId !== worldConfigId && !packHasWearers(cfgId))
+        || (appliedScaleCaps.has(cfgId) && appliedScaleCaps.get(cfgId) > packScaleCap(cfgId) + 1e-6)
+        || hasUnusedVariants(cfgId))) {
+        scheduleEviction("wearer left during variant bake");
+      }
+    }
+  });
   variantJobs.set(cfgId, job);
   return job;
 }
@@ -2772,10 +2594,10 @@ function refreshConfigPreviews() {
 /* ------------------------------------------------------------------ */
 
 /** Number of tokens on the current scene (all levels) wearing a given pack (visible rings only). */
-function tokensWearingCount(cfgId) {
+function tokensWearingCount(cfgId, wearers = sceneRingWearers()) {
   let n = 0;
   const seen = new Set();
-  for (const t of sceneRingWearers()) {
+  for (const t of wearers) {
     if (!ringShown(t) || effectivePackOf(t) !== cfgId) continue;
     const doc = tokenDocOf(t);
     const key = doc?.id || doc?.uuid || doc || t;
@@ -2786,16 +2608,66 @@ function tokensWearingCount(cfgId) {
   return n;
 }
 
+/** Release an uncommitted first-generation atlas if activateFlow() aborts before booting. */
+function cleanupUnbootedAtlas() {
+  if (booted) return;
+  topLayerClasses?.setTopAtlas(null);
+  for (const key of megaSheetKeys()) {
+    try { foundry.canvas?.TextureLoader?.unpinSource?.(key); } catch { /* noop */ }
+  }
+  const old = (atlasBaseTexture || topAtlasBaseTexture || atlasSheet || atlasCanvas || topAtlasCanvas)
+    ? {
+      canvas: atlasCanvas,
+      topCanvas: topAtlasCanvas,
+      sheet: atlasSheet,
+      baseTexture: atlasBaseTexture,
+      top: topAtlasBaseTexture
+    }
+    : null;
+  if (atlasSheet?.data?.frames) {
+    for (const key of Object.keys(atlasSheet.data.frames)) clearPixiFrameCache(key);
+  }
+  for (const key of megaSheetKeys()) {
+    try { PIXI.Assets.cache.remove(key); } catch { /* noop */ }
+    try {
+      const pc = PIXI.Assets.loader?.promiseCache;
+      if (pc && key in pc) delete pc[key];
+    } catch { /* noop */ }
+  }
+  megaPromiseEntry = null;
+  megaPromiseSheet = null;
+  atlasCanvas = null;
+  atlasCtx = null;
+  atlasBaseTexture = null;
+  atlasSheet = null;
+  topAtlasCanvas = null;
+  topAtlasCtx = null;
+  topAtlasBaseTexture = null;
+  topAtlasH = 0;
+  materialized.clear();
+  sheetSlots.clear();
+  bakedVariantsCache.clear();
+  bakedTopVariants.clear();
+  if (old) destroyRetiredTextures(old, { immediate: true });
+}
+
 /** Restore the previous atlas generation if a rebuild aborts before commit. */
 function rollbackUncommittedAtlas({ destroy = true } = {}) {
   pendingSlots.clear();
+  pendingTopVariants.clear();
   deferredFrameTextures.clear();
   pendingScaleReport = null;
   if (!pendingGenerationSwap || !retiredAtlas) {
     pendingGenerationSwap = false;
     return null;
   }
-  const unused = { sheet: atlasSheet, baseTexture: atlasBaseTexture, top: topAtlasBaseTexture };
+  const unused = {
+    sheet: atlasSheet,
+    baseTexture: atlasBaseTexture,
+    top: topAtlasBaseTexture,
+    canvas: atlasCanvas,
+    topCanvas: topAtlasCanvas
+  };
   atlasCanvas = retiredAtlas.canvas;
   atlasCtx = retiredAtlas.ctx;
   atlasBaseTexture = retiredAtlas.baseTexture;
@@ -2803,6 +2675,7 @@ function rollbackUncommittedAtlas({ destroy = true } = {}) {
   topAtlasCanvas = retiredAtlas.topCanvas;
   topAtlasCtx = retiredAtlas.topCtx;
   topAtlasBaseTexture = retiredAtlas.top;
+  topAtlasH = retiredAtlas.topH ?? topAtlasCanvas?.height ?? 0;
   atlasW = atlasCanvas?.width ?? atlasW;
   atlasH = atlasCanvas?.height ?? atlasH;
   Object.assign(pack, retiredAtlas.pack);
@@ -2824,58 +2697,73 @@ async function rebuildAtlas(reason, { evict = null } = {}) {
   if (!atlasCtx || rebuildInProgress) return false;
   rebuildInProgress = true;
   let committed = false;
+  const touchedPacks = new Set();
   const job = (async () => {
     try {
       atlasSheet.data.frames = {};
       pendingSlots.clear();
+      pendingTopVariants.clear();
       deferredFrameTextures.clear();
-      const newlyBaked = new Map();
+      const newlyBaked = new Set();
       const toUnload = new Set();
       const toUnstage = new Set();
       const toFail = new Set();
       if (evict) {
         for (const id of evict) {
-          if (materialized.has(id)) toUnload.add(id);
+          if (materialized.has(id)) {
+            toUnload.add(id);
+            touchedPacks.add(id);
+          }
         }
       }
 
-      // Same order the plan was simulated with (world first, then MRU, then
-      // staged pending packs whose textures already finished loading)
-      const isReadyPack = id => !toUnload.has(id) && (materialized.has(id) || stagedTextures.has(id));
-      const order = plannedOrder.filter(isReadyPack);
-      for (const id of [...materialized.keys(), ...stagedTextures.keys()]) {
-        if (isReadyPack(id) && !order.includes(id)) order.push(id);
-      }
+      // Advance the shelf cursor past a planned pack's simulated main rects
+      // when that pack is skipped or fails mid-rebuild, preventing non-monotonic
+      // shelf reflow from pushing later packs past `topAtlasH` or `atlasH`.
+      const reservePlannedPack = (cfgId) => {
+        const pRects = plannedRects.get(cfgId);
+        if (!pRects?.length) return;
+        const scale = packScale(cfgId);
+        for (const r of mainRects(pRects)) {
+          const { w, h } = scaledFrameSize(r.data.frame, scale);
+          shelfPlace(pack, w, h, atlasW);
+        }
+      };
+
+      // Walk only `plannedOrder` so dropped planned packs still reserve their
+      // simulated shelf slots; unplanned packs staged mid-rebuild stay outside
+      // this pass and are placed/replanned cleanly by `bakeWhenRoom` after commit.
+      const isReadyPack = id => !toUnload.has(id)
+        && !isFailed(id)
+        && (materialized.has(id) || stagedTextures.has(id) || stagedStrips.has(id));
+      const order = [...plannedOrder];
 
       for (const cfgId of order) {
+        if (!isReadyPack(cfgId)) {
+          reservePlannedPack(cfgId);
+          continue;
+        }
         const wasMaterialized = materialized.has(cfgId);
-        if (!wasMaterialized && !stagedTextures.has(cfgId)) continue;
+        if (!wasMaterialized && !stagedTextures.has(cfgId) && !stagedStrips.has(cfgId)) {
+          reservePlannedPack(cfgId);
+          continue;
+        }
         if (!sheetSources.has(cfgId)) {
+          touchedPacks.add(cfgId);
           if (wasMaterialized) toUnload.add(cfgId);
           else toUnstage.add(cfgId);
+          reservePlannedPack(cfgId);
           continue;
         }
-        let tex;
-        try {
-          tex = await loadSourceTexture(cfgId);
-        } catch (e) {
-          console.warn(`${MODULE_ID} | rebuild: cannot reload "${cfgId}", dropping`, e);
-          if (cfgId !== worldConfigId) {
-            toFail.add(cfgId);
-            if (wasMaterialized) toUnload.add(cfgId);
-            else toUnstage.add(cfgId);
-          }
-          continue;
-        }
-        await ensureTopImages(cfgId);
-        if (!materialized.has(cfgId) && !stagedTextures.has(cfgId)) continue;
         const liveRects = bakeRects(cfgId);
         // A non-world pack whose last wearer disappeared while the rebuild was
         // loading textures has nothing left to bake — defer eviction to commit
         // instead of mutating live state mid-rebuild.
         if (!liveRects.length && cfgId !== worldConfigId) {
+          touchedPacks.add(cfgId);
           if (materialized.has(cfgId)) toUnload.add(cfgId);
           else toUnstage.add(cfgId);
+          reservePlannedPack(cfgId);
           continue;
         }
         // Bake at most the variants createAtlas() planned for (filtering out
@@ -2884,21 +2772,84 @@ async function rebuildAtlas(reason, { evict = null } = {}) {
         // topped up after commitAtlas().
         const planned = plannedRects.get(cfgId);
         let rects = liveRects;
-        if (planned?.length) {
+        if (planned) {
           const liveVariants = new Set(liveRects.map(r => r.variant));
           const intersection = planned.filter(r => liveVariants.has(r.variant));
           rects = intersection.length ? intersection : (wasMaterialized ? planned : []);
         }
-        if (!rects.length) continue;
-        if (!bakeSheetPixels(cfgId, tex, rects, { defer: true })) {
+        if (!rects.length) {
+          if (cfgId !== worldConfigId) {
+            touchedPacks.add(cfgId);
+            if (wasMaterialized) toUnload.add(cfgId);
+            else toUnstage.add(cfgId);
+          }
+          reservePlannedPack(cfgId);
+          continue;
+        }
+        const planOpt = planned ?? null;
+
+        // 1. Ultra-fast path (~0.1ms): copy already-baked slots straight from
+        // retiredAtlas without touching network, IDB, or WebP decoders.
+        if (wasMaterialized && blitPackFromRetired(cfgId, rects, { defer: true, plannedRects: planOpt })) {
+          continue;
+        }
+
+        // 2. Fast path (~0.2ms): pack was staged with pre-cropped strips by
+        // materializeSheet / ensureVariantsFor.
+        const stagedStrip = stagedStrips.get(cfgId);
+        if (stagedStrip && bakeSheetPixelsFromStrips(cfgId, stagedStrip.stripsByVariant, rects, { defer: true, plannedRects: planOpt })) {
+          if (!materialized.has(cfgId)) newlyBaked.add(cfgId);
+          continue;
+        }
+
+        // 3. Cached strip path (~4-12ms): load lossless PNG strip from IDB.
+        const cachedStrip = await loadCachedStripsForRects(cfgId, rects);
+        if (cachedStrip) {
+          try {
+            if (!materialized.has(cfgId) && !stagedTextures.has(cfgId) && !stagedStrips.has(cfgId)) {
+              reservePlannedPack(cfgId);
+              continue;
+            }
+            if (bakeSheetPixelsFromStrips(cfgId, cachedStrip.stripsByVariant, rects, { defer: true, plannedRects: planOpt })) {
+              if (!materialized.has(cfgId)) newlyBaked.add(cfgId);
+              continue;
+            }
+          } finally {
+            cachedStrip.closeAll();
+          }
+        }
+
+        // 4. Full spritesheet fallback (upscale or cold uncached pack).
+        touchedPacks.add(cfgId);
+        let tex;
+        try {
+          const [loadedTex] = await Promise.all([loadSourceTexture(cfgId), ensureTopImages(cfgId)]);
+          tex = loadedTex;
+        } catch (e) {
+          console.warn(`${MODULE_ID} | rebuild: cannot reload "${cfgId}", dropping`, e);
+          if (cfgId !== worldConfigId) {
+            toFail.add(cfgId);
+            if (wasMaterialized) toUnload.add(cfgId);
+            else toUnstage.add(cfgId);
+          }
+          reservePlannedPack(cfgId);
+          continue;
+        }
+        if (!materialized.has(cfgId) && !stagedTextures.has(cfgId) && !stagedStrips.has(cfgId)) {
+          reservePlannedPack(cfgId);
+          continue;
+        }
+        if (!bakeSheetPixels(cfgId, tex, rects, { defer: true, plannedRects: planOpt })) {
           if (cfgId !== worldConfigId) {
             toFail.add(cfgId);
             if (materialized.has(cfgId)) toUnload.add(cfgId);
             else toUnstage.add(cfgId);
           }
+          reservePlannedPack(cfgId);
           continue;
         }
-        if (!materialized.has(cfgId)) newlyBaked.set(cfgId, tex);
+        cachePackMedStripFromTextures(cfgId, tex);
+        if (!materialized.has(cfgId)) newlyBaked.add(cfgId);
       }
 
       if (!Object.keys(atlasSheet.data.frames).length
@@ -2927,6 +2878,14 @@ async function rebuildAtlas(reason, { evict = null } = {}) {
     await job;
   } finally {
     rebuildInProgress = false;
+    const toRelease = new Set([...touchedPacks, ...deferredReleasePacks]);
+    deferredReleasePacks.clear();
+    for (const cfgId of toRelease) {
+      if (!pendingSheets.has(cfgId) && !variantJobs.has(cfgId) && !overlayRetryJobs.has(cfgId) && !stagedTextures.has(cfgId)) {
+        releasePackTopImages(cfgId);
+        releaseSourceTexture(cfgId);
+      }
+    }
   }
   return committed;
 }
@@ -2953,6 +2912,7 @@ async function evictUnplaced(reason = "manual") {
     id !== worldConfigId
     && !pendingSheets.has(id)  // don't yank packs that are mid-bake
     && !variantJobs.has(id)
+    && !overlayRetryJobs.has(id)
     && !packHasWearers(id, wearers));
   // Demand can also shrink without a pack leaving: a token got smaller (or a
   // larger wearer left while a smaller one still wears the pack), so its
@@ -2962,9 +2922,19 @@ async function evictUnplaced(reason = "manual") {
     !victimSet.has(id)
     && !pendingSheets.has(id)
     && !variantJobs.has(id)
+    && !overlayRetryJobs.has(id)
     && ((appliedScaleCaps.has(id) && appliedScaleCaps.get(id) > packScaleCap(id, undefined, wearers) + 1e-6)
       || hasUnusedVariants(id, wearers)));
-  if (!victims.length && !overshot.length) return;
+  // A pack that triggered a wider/taller plan while pending and then lost its
+  // wearers before materializing leaves empty space reserved in `plannedOrder`.
+  const stalePlanned = plannedOrder.filter(id =>
+    id !== worldConfigId
+    && !materialized.has(id)
+    && !pendingSheets.has(id)
+    && !variantJobs.has(id)
+    && !overlayRetryJobs.has(id)
+    && (!packHasWearers(id, wearers) || isFailed(id)));
+  if (!victims.length && !overshot.length && !stalePlanned.length) return;
   // Re-plan instead of plain rebuild: freed budget steps remaining packs
   // back up toward their start quality and shrinks the atlas. Victims stay
   // live in the current atlas until commitAtlas() succeeds so a failed
@@ -2972,6 +2942,7 @@ async function evictUnplaced(reason = "manual") {
   const reasonParts = [];
   if (victims.length) reasonParts.push(`evicted ${victims.join(", ")}`);
   if (overshot.length) reasonParts.push(`demand shrank for ${overshot.join(", ")}`);
+  if (stalePlanned.length) reasonParts.push(`compacted unused plan for ${stalePlanned.join(", ")}`);
   const rebuilt = await replanAndRefresh(`${reasonParts.join("; ")} (${reason})`, { evict: victims });
   // A pack finishing its bake while we ran would have been missed — re-check
   if (rebuilt && [...materialized.keys()].some(id => id !== worldConfigId && !packHasWearers(id))) {
@@ -3018,36 +2989,57 @@ function variantLabel(cfgId) {
   return baked.join("+") || null;
 }
 
+function cachedSourceTexture(cfgId) {
+  const staged = stagedTextures.get(cfgId);
+  if (textureUsable(staged)) return staged;
+  const path = sheetSources.get(cfgId)?.imgPath;
+  if (!path) return null;
+  try {
+    const bust = foundry.utils.getCacheBustURL?.(path);
+    const cached = PIXI.Assets.cache.has(path)
+      ? PIXI.Assets.cache.get(path)
+      : (bust && PIXI.Assets.cache.has(bust) ? PIXI.Assets.cache.get(bust) : null);
+    return textureUsable(cached) ? cached : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Snapshot of module internals as plain data (safe to call at any time). */
 function buildStatus() {
   const atlasPx = atlasW * atlasH;
+  const overlayPx = topAtlasCtx ? (atlasW * topAtlasH) : 0;
   let slotPx = 0, slotCount = 0;
   for (const slots of sheetSlots.values()) {
     slotCount += slots.length;
     for (const s of slots) slotPx += s.w * s.h;
   }
-  const inUse = bakeOrder(planningSet());
-  const rectsById = new Map(inUse.map(id => [id, bakeRects(id)]));
-  const plannedPx = atlasCtx ? simulateHeight(atlasW, inUse, id => packScale(id), rectsById) : 0;
-  const fullQualityPx = atlasCtx ? simulateHeight(atlasW, inUse, id => packStartScale(id), rectsById) : 0;
+  const wearers = sceneRingWearers();
+  const rawInUse = planningSet();
+  const rectsById = new Map(rawInUse.map(id => [id, bakeRects(id)]));
+  const inUse = bakeOrder(rawInUse, rectsById);
+  const capById = new Map([...sheetFrameIds.keys()].map(id => [id, packScaleCap(id, undefined, wearers)]));
+  const plannedPx = atlasCtx ? simulateLayout(atlasW, inUse, id => scaleAssignments.get(id) ?? capById.get(id) ?? 1, rectsById).height : 0;
+  const fullQualityPx = atlasCtx ? simulateLayout(atlasW, inUse, id => capById.get(id) ?? 1, rectsById).height : 0;
 
   const packList = [...sheetFrameIds.keys()].map(cfgId => {
-    const tex = materialized.get(cfgId);
-    const scale = packScale(cfgId);
+    const tex = cachedSourceTexture(cfgId);
+    const startScale = capById.get(cfgId) ?? 1;
+    const scale = scaleAssignments.get(cfgId) ?? startScale;
     return {
       id: cfgId,
       label: packLabel(cfgId),
       state: packState(cfgId),
       scale: +scale.toFixed(2),
-      startScale: +packStartScale(cfgId).toFixed(2),
+      startScale: +startScale.toFixed(2),
       planned: scaleAssignments.has(cfgId),
       frames: sheetFrameIds.get(cfgId)?.size ?? 0,
       topFrames: [...(sheetFrameIds.get(cfgId) ?? [])].filter(k => k.endsWith("-top")).length,
       bakedSlots: sheetSlots.get(cfgId)?.length ?? 0,
       variants: variantLabel(cfgId),
       variantsAll: sheetSources.get(cfgId)?.variantCount ?? 0,
-      cap: Math.round(100 * packScaleCap(cfgId)),
-      tokens: tokensWearingCount(cfgId),
+      cap: Math.round(100 * startScale),
+      tokens: tokensWearingCount(cfgId, wearers),
       sourceMB: textureUsable(tex) ? +((tex.width * tex.height * 4) / (1024 * 1024)).toFixed(1) : 0,
       idleSec: lastUsed.has(cfgId) ? Math.round((Date.now() - lastUsed.get(cfgId)) / 1000) : null
     };
@@ -3064,9 +3056,10 @@ function buildStatus() {
       w: atlasW,
       h: atlasH,
       overlayAtlas: !!topAtlasCtx,
+      overlayAtlasH: topAtlasCtx ? topAtlasH : 0,
       gpuMaxTextureSize: getMaxTextureSize(),
       sizeLimit: atlasMaxSide(),
-      megabytes: +(atlasPx * 4 * (topAtlasCtx ? 2 : 1) / (1024 * 1024)).toFixed(1),
+      megabytes: +((atlasPx + overlayPx) * 4 / (1024 * 1024)).toFixed(1),
       slotCount,
       rowFill: atlasH ? Math.min(1, (pack.y + pack.rowH) / atlasH) : 0,
       pixelFill: atlasPx ? slotPx / atlasPx : 0,
@@ -3097,7 +3090,7 @@ function printStatus() {
   const pct = x => `${(100 * x).toFixed(0)}%`;
   console.group(`%c${MODULE_ID} | status${s.booted ? "" : " (NOT BOOTED)"}`, "font-weight:bold");
   console.log(`bake budget: automatic, ${s.packs.degraded} pack(s) degraded`);
-  console.log(`atlas: ${s.atlas.w}x${s.atlas.h}px${s.atlas.overlayAtlas ? " + overlay atlas" : ""} = ${s.atlas.megabytes} MB, ` +
+  console.log(`atlas: ${s.atlas.w}x${s.atlas.h}px${s.atlas.overlayAtlas ? ` + overlay ${s.atlas.w}x${s.atlas.overlayAtlasH}px` : ""} = ${s.atlas.megabytes} MB, ` +
     `GPU max texture ${s.atlas.gpuMaxTextureSize}px, size limit ${s.atlas.sizeLimit}px`);
   console.log(`atlas fill: ${pct(s.atlas.rowFill)} of rows, ${pct(s.atlas.pixelFill)} of pixels, ${s.atlas.slotCount} frame slot(s)`);
   console.log(`layout: ${s.atlas.plannedPx}px for ${s.packs.planned} in-use pack(s) vs ${s.atlas.fullQualityPx}px at full quality, ${s.atlas.h}px available — ${s.atlas.fitsAllIndexed ? "OK" : "OVERFLOW, some packs will fall back"}`);
@@ -3111,6 +3104,69 @@ function printStatus() {
   return s;
 }
 
+/** Standalone overlay rects (`imageOverride`) whose main variant is baked in
+ * the active atlas but whose top-layer pixels are missing from `bakedTopVariants`. */
+function missingOverlayRects(cfgId) {
+  if (!topAtlasCtx || !materialized.has(cfgId)) return [];
+  const src = sheetSources.get(cfgId);
+  if (!src) return [];
+  const bakedKeys = new Set((sheetSlots.get(cfgId) ?? []).map(s => s.key));
+  return src.rects.filter(r =>
+    r.isTop && r.imageOverride && bakedKeys.has(r.variant) && !bakedTopVariants.has(r.variant)
+  );
+}
+
+/** Retry loading and baking missing standalone overlay images for an already-materialized pack. */
+async function retryPackOverlays(cfgId) {
+  if (overlayRetryJobs.has(cfgId)) return overlayRetryJobs.get(cfgId);
+
+  const job = Promise.resolve().then(async () => {
+    if (pendingSheets.has(cfgId)) await pendingSheets.get(cfgId).catch(() => {});
+    if (variantJobs.has(cfgId)) await variantJobs.get(cfgId).catch(() => {});
+    if (!missingOverlayRects(cfgId).length) return materialized.has(cfgId);
+    await ensureTopImages(cfgId);
+    while (rebuildInProgress) await rebuildPromise;
+    if (!topAtlasCtx || !materialized.has(cfgId)) return false;
+    const missing = missingOverlayRects(cfgId);
+    if (!missing.length) return true;
+    const slotByKey = new Map((sheetSlots.get(cfgId) ?? []).map(s => [s.key, s]));
+    let drew = false;
+    let allBaked = true;
+    for (const r of missing) {
+      const slot = slotByKey.get(r.variant);
+      const ov = topImageTexture(r.imageOverride);
+      if (!slot || !ov || slot.y + slot.h > topAtlasCanvas.height) {
+        allBaked = false;
+        continue;
+      }
+      const fr = r.data.frame;
+      topAtlasCtx.drawImage(ov.baseTexture.resource.source, fr.x, fr.y, fr.w, fr.h,
+        slot.x, slot.y, slot.w, slot.h);
+      bakedTopVariants.add(r.variant);
+      drew = true;
+    }
+    if (drew) {
+      updateLiveAtlasTextures();
+      if (booted) refreshPackWearers(cfgId);
+    }
+    return allBaked;
+  }).finally(() => {
+    if (overlayRetryJobs.get(cfgId) === job) overlayRetryJobs.delete(cfgId);
+    if (!pendingSheets.has(cfgId) && !variantJobs.has(cfgId)) {
+      stagedTextures.delete(cfgId);
+      releasePackTopImages(cfgId);
+      releaseSourceTexture(cfgId);
+      if (booted && ((cfgId !== worldConfigId && !packHasWearers(cfgId))
+        || (appliedScaleCaps.has(cfgId) && appliedScaleCaps.get(cfgId) > packScaleCap(cfgId) + 1e-6)
+        || hasUnusedVariants(cfgId))) {
+        scheduleEviction("wearer left during overlay retry");
+      }
+    }
+  });
+  overlayRetryJobs.set(cfgId, job);
+  return job;
+}
+
 /** Forget packs that failed to bake and try them again (no reload needed). */
 async function retryFailed({ quiet = false, allowReplan = true } = {}) {
   if (!atlasCtx) {
@@ -3118,7 +3174,9 @@ async function retryFailed({ quiet = false, allowReplan = true } = {}) {
     return {};
   }
   const ids = [...failedSheets.keys()].filter(id => sheetSources.has(id));
-  if (!ids.length) {
+  failedTopImages.clear();
+  const overlayIds = [...materialized].filter(id => !ids.includes(id) && missingOverlayRects(id).length > 0);
+  if (!ids.length && !overlayIds.length) {
     if (!quiet) console.log(`${MODULE_ID} | no failed packs to retry`);
     return {};
   }
@@ -3126,6 +3184,7 @@ async function retryFailed({ quiet = false, allowReplan = true } = {}) {
   capacityWarned = false;
   const results = {};
   for (const id of ids) results[id] = await materializeSheet(id, { allowReplan });
+  for (const id of overlayIds) results[id] = await retryPackOverlays(id);
   if (!quiet) {
     console.table(Object.entries(results).map(([id, ok]) => ({ pack: id, baked: ok === true, deferred: ok === "deferred" })));
   }
@@ -3137,13 +3196,169 @@ async function retryFailed({ quiet = false, allowReplan = true } = {}) {
   return results;
 }
 
+function resolvePackSource(cfgId, src = sheetSources.get(cfgId)) {
+  const cfg = src?.config;
+  const explicit = cfg?.source ?? cfg?.group;
+  if (typeof explicit === "string" && explicit.trim()) return explicit.trim();
+
+  const sheetSrc = String(src?.sheetSrc ?? globalThis.CONFIG?.Token?.ring?.getConfig?.(cfgId)?.spritesheet ?? "");
+  const modMatch = sheetSrc.match(/(?:^|\/)modules\/([^/]+)\//);
+  if (modMatch) {
+    return game.modules?.get?.(modMatch[1])?.title || modMatch[1];
+  }
+  const sysMatch = sheetSrc.match(/(?:^|\/)systems\/([^/]+)\//);
+  if (sysMatch) {
+    return game.system?.id === sysMatch[1] ? (game.system.title || sysMatch[1]) : sysMatch[1];
+  }
+  if (sheetSrc.startsWith("canvas/tokens/") || cfgId === "coreSteel" || cfgId === "coreBronze") {
+    return "Foundry VTT";
+  }
+  if (/^https?:\/\//i.test(sheetSrc)) {
+    try {
+      const host = new URL(sheetSrc).hostname.toLowerCase();
+      if (host.includes("empyrea")) return "Empyrea";
+      return host.replace(/^www\./, "");
+    } catch { /* noop */ }
+  }
+  return game.i18n?.localize?.("MRINGS.GroupOther") || "Other";
+}
+
+/** Pick representative med/smallest variant rects for thumbnail generation. */
+function pickThumbnailRects(cfgId) {
+  const src = sheetSources.get(cfgId);
+  if (!src?.rects?.length) return null;
+  const baseKey = resolveVariantKey(cfgId, 1)
+    ?? src.rects.find(r => !r.isTop && !r.key.endsWith("-bkg") && !r.key.endsWith("-msk") && !r.key.endsWith("-top"))?.key
+    ?? null;
+  if (!baseKey) return null;
+  const ringR = src.rects.find(r => r.key === baseKey);
+  if (!ringR) return null;
+  const bkgR = src.rects.find(r => r.key === `${baseKey}-bkg`) ?? null;
+  const topR = src.rects.find(r => r.isTop && r.variant === baseKey) ?? null;
+  const imgUrl = src.imgPath ?? resolveSheetURL(src.metaImage, src.sheetSrc);
+  return {
+    baseKey,
+    imgUrl,
+    ringRect: ringR.data.frame,
+    bkgRect: bkgR?.data?.frame ?? null,
+    topRect: topR?.data?.frame ?? null,
+    topImgUrl: topR?.imageOverride ?? null
+  };
+}
+
+/**
+ * Draw a baked pack's thumbnail directly from the active atlas canvases (zero
+ * network fetch or source decoding). Calling with only `cfgId` checks whether
+ * a baked thumbnail is available without allocating a canvas.
+ */
+function drawBakedRingThumb(cfgId, targetCtx = null, size = 0) {
+  const srcCanvas = pendingGenerationSwap ? retiredAtlas?.canvas : atlasCanvas;
+  const slots = (pendingGenerationSwap ? retiredAtlas?.slots : sheetSlots)?.get(cfgId);
+  if (!srcCanvas || !materialized.has(cfgId) || !slots?.length) return false;
+
+  const baseKey = resolveVariantKey(cfgId, 1);
+  // Only sample the exact med (`baseKey`) variant when known so a non-medium
+  // baked slot (e.g. 2x2 large) is never cached in IDB under `med`'s thumb key.
+  const ringSlot = baseKey
+    ? slots.find(s => s.key === baseKey)
+    : slots.find(s => !s.key.endsWith("-bkg") && !s.key.endsWith("-msk") && !s.key.endsWith("-top"));
+  if (!ringSlot) return false;
+  if (size > 0 && (ringSlot.w < size || ringSlot.h < size)) return false;
+
+  const srcTop = pendingGenerationSwap ? retiredAtlas?.topCanvas : topAtlasCanvas;
+  const srcTopH = pendingGenerationSwap ? (retiredAtlas?.topH ?? 0) : topAtlasH;
+  const topSet = pendingGenerationSwap ? retiredAtlas?.bakedTopVariants : bakedTopVariants;
+  const expectsTop = Boolean(sheetSources.get(cfgId)?.rects?.some(r => r.isTop && r.variant === ringSlot.key));
+  if (expectsTop && (!srcTop || !(srcTopH > 0) || ringSlot.y + ringSlot.h > srcTop.height || !topSet?.has(ringSlot.key))) {
+    // Refuse incomplete overlay thumbnails so IndexedDB never caches a ring missing its top layer.
+    return false;
+  }
+  if (!targetCtx) return true;
+
+  const bkgSlot = slots.find(s => s.key === `${ringSlot.key}-bkg`) ?? null;
+
+  targetCtx.clearRect(0, 0, size, size);
+  const { offset, drawSize } = computeThumbDrawBox(size, sheetScale.get(cfgId));
+  if (bkgSlot) {
+    targetCtx.drawImage(srcCanvas, bkgSlot.x, bkgSlot.y, bkgSlot.w, bkgSlot.h, offset, offset, drawSize, drawSize);
+  }
+  targetCtx.drawImage(srcCanvas, ringSlot.x, ringSlot.y, ringSlot.w, ringSlot.h, offset, offset, drawSize, drawSize);
+
+  if (expectsTop) {
+    targetCtx.drawImage(srcTop, ringSlot.x, ringSlot.y, ringSlot.w, ringSlot.h, offset, offset, drawSize, drawSize);
+  }
+  return true;
+}
+
+/** Build structured pack descriptors for the visual Ring Gallery & grouped select. */
+function getGalleryEntries() {
+  const choices = getRingChoices({ indexedOnly: true });
+  const entries = [];
+  for (const [id, label] of Object.entries(choices)) {
+    const src = sheetSources.get(id);
+    const thumb = pickThumbnailRects(id);
+    const medVariant = resolveVariantKey(id, 1);
+    entries.push({
+      id,
+      label,
+      source: resolvePackSource(id, src),
+      hasOverlay: hasOverlayRects(src?.rects ?? []),
+      scale: sheetScale.get(id) ?? 1,
+      medCacheKey: variantCacheKeyFor(id, medVariant),
+      onSourceDecoded: (mainImg, topImg) => cachePackMedStripFromImages(
+        id,
+        mainImg,
+        (r) => {
+          if (topImg) return topImg;
+          if (r.imageOverride && r.imageOverride === sourceImgPath(id)) return mainImg;
+          return null;
+        }
+      ),
+      thumb
+    });
+  }
+  entries.sort((a, b) => a.label.localeCompare(b.label, game.i18n?.lang || undefined));
+  return entries;
+}
+
 function registerApi() {
   const api = {
     status: printStatus,
     packs: () => buildStatus().packList,
     retryFailed: () => retryFailed(),
     evictNow: () => evictUnplaced("manual"),
-    replan: () => replanAndRebuild("manual")
+    replan: () => (booted && atlasCtx ? replanAndRefresh("manual", { retryFailures: true }) : undefined),
+    openGallery: (opts = {}) => {
+      const standalone = !opts.ownerApp && !("onSelect" in opts);
+      const nextOpts = {
+        ...opts,
+        getEntries: getGalleryEntries,
+        drawBakedThumb: drawBakedRingThumb
+      };
+      if (standalone) {
+        const controlled = globalThis.canvas?.tokens?.controlled ?? [];
+        if (!("selectedId" in opts) && controlled.length) {
+          const vals = new Set(controlled.map(t => normalizeRingValue(t.document?.getFlag?.(MODULE_ID, "ringAppearance")) || ""));
+          if (vals.size === 1) nextOpts.selectedId = [...vals][0];
+        }
+        nextOpts.onSelect = (ringId) => {
+          const byScene = new Map();
+          for (const t of globalThis.canvas?.tokens?.controlled ?? []) {
+            const doc = t.document;
+            if (!doc?.isOwner || !doc.parent || !doc.id) continue;
+            let list = byScene.get(doc.parent);
+            if (!list) { list = []; byScene.set(doc.parent, list); }
+            list.push({ _id: doc.id, [FLAG_PATH]: ringId ?? "" });
+          }
+          for (const [scene, updates] of byScene) {
+            scene.updateEmbeddedDocuments("Token", updates).catch(err =>
+              console.warn(`${MODULE_ID} | failed to apply ring from gallery:`, err)
+            );
+          }
+        };
+      }
+      return openRingGallery(nextOpts);
+    }
   };
   const mod = game.modules?.get(MODULE_ID);
   if (mod) mod.api = api;
@@ -3165,9 +3380,36 @@ function applyRingContext(token) {
     applyRingContextInner(token);
   } catch (e) {
     console.error(`${MODULE_ID} | applyRingContext failed`, e);
-    setAllowed(null);
+    moduleContext.allowed = null;
     moduleContext.renderPack = null;
   }
+}
+
+function docRenderKey(token) {
+  const doc = tokenDocOf(token);
+  return doc?.uuid || doc?.id || null;
+}
+
+function recordRenderedPack(token, packId) {
+  if (!token || !packId) return;
+  lastRenderedPackOf.set(token, packId);
+  // Config/drag previews must not overwrite the real token's fallback pack.
+  if (token._previewType === "config" || token.isPreview) return;
+  const key = docRenderKey(token);
+  if (key) {
+    if (lastRenderedPackByDoc.size > 500 && !lastRenderedPackByDoc.has(key)) {
+      lastRenderedPackByDoc.clear();
+    }
+    lastRenderedPackByDoc.set(key, packId);
+  }
+}
+
+function getLastRenderedPack(token) {
+  if (!token) return null;
+  const direct = lastRenderedPackOf.get(token);
+  if (direct) return direct;
+  const key = docRenderKey(token);
+  return key ? (lastRenderedPackByDoc.get(key) ?? null) : null;
 }
 
 /** Render with the world pack's baked frames (fallback while the token's own
@@ -3175,12 +3417,42 @@ function applyRingContext(token) {
 function useWorldFallback() {
   const worldBaked = worldConfigId ? bakedVariantsOf(worldConfigId) : null;
   if (worldBaked?.size) {
-    setAllowed(worldBaked);
+    moduleContext.allowed = worldBaked;
     moduleContext.renderPack = worldConfigId;
   } else {
-    setAllowed(null);
+    moduleContext.allowed = null;
     moduleContext.renderPack = null;
   }
+}
+
+/**
+ * While a newly selected ring pack is still baking asynchronously, keep
+ * displaying the token's previously rendered baked ring instead of flashing
+ * the world default ring for a few frames. Falls back to the world pack for
+ * unknown/failed packs or when the previous pack is no longer baked.
+ */
+function usePendingOrWorldFallback(token, requestedId) {
+  if (requestedId && sheetFrameIds.has(requestedId) && !isFailed(requestedId)) {
+    const prevId = getLastRenderedPack(token);
+    if (prevId && prevId !== requestedId && materialized.has(prevId)) {
+      const prevBaked = bakedVariantsOf(prevId);
+      if (prevBaked.size) {
+        const tData = foundry.canvas?.placeables?.tokens?.TokenRing?.texturesData;
+        let drawable = !tData;
+        if (tData) {
+          for (const k of prevBaked) {
+            if (tData[k]) { drawable = true; break; }
+          }
+        }
+        if (drawable) {
+          moduleContext.allowed = prevBaked;
+          moduleContext.renderPack = prevId;
+          return;
+        }
+      }
+    }
+  }
+  useWorldFallback();
 }
 
 function applyRingContextInner(token) {
@@ -3200,10 +3472,11 @@ function applyRingContextInner(token) {
     // referenced — until its frames land, the closest baked one stands in.
     const have = bakedVariantsOf(packId);
     if (have.size) {
-      setAllowed(have);
+      moduleContext.allowed = have;
       moduleContext.renderPack = packId;
+      recordRenderedPack(token, packId);
     } else {
-      useWorldFallback();
+      usePendingOrWorldFallback(token, rid);
     }
     const want = resolveVariantKey(packId, tokenTargetRingSize(token));
     const capExceeded = tokenScaleCap(packId, token) > (appliedScaleCaps.get(packId) ?? 1) + 1e-6;
@@ -3217,7 +3490,7 @@ function applyRingContextInner(token) {
       });
     }
   } else {
-    useWorldFallback();
+    usePendingOrWorldFallback(token, rid);
     // Kick off lazy baking; this token redraws once the frames land. ALWAYS
     // attach — even when another wearer's bake is already pending or a
     // rebuild is running (materializeSheet waits behind both and dedupes
@@ -3225,9 +3498,13 @@ function applyRingContextInner(token) {
     // on the world default: only the token that happened to kick the bake
     // off ever redrawed when it completed.
     if (rid && booted && !isFailed(rid)) {
-      if (!sheetFrameIds.has(rid) && !warnedUnknownPacks.has(rid)) {
-        warnedUnknownPacks.add(rid);
-        console.warn(`${MODULE_ID} | token "${token?.name ?? "?"}" requests unknown ring pack "${rid}" — using world default`);
+      if (!sheetFrameIds.has(rid)) {
+        if (!warnedUnknownPacks.has(rid)) {
+          warnedUnknownPacks.add(rid);
+          console.warn(`${MODULE_ID} | token "${token?.name ?? "?"}" requests unknown ring pack "${rid}" — using world default`);
+        }
+        // Unregistered/removed packs cannot be baked and must not pollute failedSheets.
+        if (!CONFIG.Token.ring?.getConfig?.(rid)) return;
       }
       materializeSheet(rid).then(ok => {
         // Loop guard: deferred (no need recorded yet) or failed bakes must
@@ -3329,11 +3606,38 @@ function syncTopLayerBit(ring) {
   else ring.effects &= ~TOP_LAYER_EFFECT;
 }
 
+const ringsInConfigure = new WeakSet();
+
+/** Mirror Foundry v14's TokenRing##adjustScaleByFitMode multiplier for tokens without an explicit subject. */
+function computeFitScaleRatio(token, fit, tw, th) {
+  const longSide = Math.max(tw, th);
+  const shortSide = Math.min(tw, th);
+  if (!(longSide > 0 && shortSide > 0)) return 1;
+  if (fit === "fill") return longSide / shortSide;
+  const size = token?.document?.getSize?.();
+  const baseWidth = Number(size?.width);
+  const baseHeight = Number(size?.height);
+  if (!(baseWidth > 0 && baseHeight > 0)) return 1;
+  let meshScale;
+  switch (fit) {
+    case "cover": meshScale = Math.max(baseWidth / tw, baseHeight / th); break;
+    case "width": meshScale = baseWidth / tw; break;
+    case "height": meshScale = baseHeight / th; break;
+    case "contain":
+    default: meshScale = Math.min(baseWidth / tw, baseHeight / th); break;
+  }
+  const meshDiameter = longSide * meshScale;
+  const ringDiameter = Math.min(baseWidth, baseHeight);
+  const ratio = meshDiameter / ringDiameter;
+  return (Number.isFinite(ratio) && ratio > 0) ? ratio : 1;
+}
+
 /** Fix Foundry v14's TokenRing#configureSize padding math when c0 < 1:
  * core computes `scalePadding = (1 - c0) * maxSideLength` in world grid
- * pixels instead of `((1 / c0) - 1) * (longSide / 2)` in texture pixels,
+ * pixels instead of `((1 / effectiveC) - 1) * (longSide / 2)` in texture pixels,
  * clipping enlarged rings into a square box and mis-scaling them whenever
- * the texture resolution differs from the grid pixel size. */
+ * the texture resolution differs from the grid pixel size. Preserves core's
+ * `#adjustScaleByFitMode` multiplier when `!hasDistinctSubjectTexture`. */
 function fixLowScalePadding(ring, opts) {
   const scaleMultiplier = Number.isFinite(opts?.scaleMultiplier) ? opts.scaleMultiplier : 1;
   const rawSubjScale = Number(ring.token?.document?.ring?.subject?.scale);
@@ -3348,24 +3652,37 @@ function fixLowScalePadding(ring, opts) {
   const shortSide = Math.min(tw, th);
   if (!mesh || !(longSide > 0 && shortSide > 0)) return;
 
-  const scalePadding = ((1 / c0) - 1) * (longSide / 2);
+  const explicitSubject = Boolean(ring.token?.document?.hasDistinctSubjectTexture);
+  const fit = opts?.fit ?? ring.token?.document?.texture?.fit ?? "contain";
+  const fitRatio = explicitSubject ? 1 : computeFitScaleRatio(ring.token, fit, tw, th);
+  const effectiveC = c0 * fitRatio;
+
   const padding = (longSide - shortSide) / 2;
   const paddingX = (tw < th) ? padding : 0;
   const paddingY = (tw > th) ? padding : 0;
+
+  let scalePadding = 0;
+  let scaleAdjustment = 1;
+  if (effectiveC < 1) {
+    scalePadding = ((1 / effectiveC) - 1) * (longSide / 2);
+    ring.scaleCorrection = 1;
+    scaleAdjustment = effectiveC;
+  } else {
+    ring.scaleCorrection = effectiveC;
+  }
+
   mesh.paddingX = paddingX + scalePadding;
   mesh.paddingY = paddingY + scalePadding;
 
-  ring.scaleCorrection = 1;
-  const scaleAdjustment = c0;
   const aspectRatioAdjustment = (shortSide / longSide) * scaleAdjustment;
   ring.scaleAdjustmentX = paddingX ? aspectRatioAdjustment : scaleAdjustment;
   ring.scaleAdjustmentY = paddingY ? aspectRatioAdjustment : scaleAdjustment;
 
   const TokenRing = ring.constructor;
   const nullUvs = CONFIG.Token?.ring?.shaderClass?.nullUvs;
-  ring.ringUVs = TokenRing.getTextureUVs(ring.ringName, 1) ?? nullUvs;
-  ring.bkgUVs = TokenRing.getTextureUVs(ring.bkgName, 1) ?? nullUvs;
-  ring.maskUVs = TokenRing.getTextureUVs(ring.maskName, 1) ?? nullUvs;
+  ring.ringUVs = TokenRing.getTextureUVs(ring.ringName, ring.scaleCorrection) ?? nullUvs;
+  ring.bkgUVs = TokenRing.getTextureUVs(ring.bkgName, ring.scaleCorrection) ?? nullUvs;
+  ring.maskUVs = TokenRing.getTextureUVs(ring.maskName, ring.scaleCorrection) ?? nullUvs;
 }
 
 function runConfigureSize(ring, options, callOriginal) {
@@ -3382,11 +3699,10 @@ function runConfigureSize(ring, options, callOriginal) {
     fixLowScalePadding(ring, opts);
     // Core's _refreshSize / _refreshMesh calls configureSize without a
     // matching configureVisuals; keep the top-layer bit and any changed
-    // default ring/background colors in sync right here too (skip on the
-    // initial TokenRing#configure call, where prevDefRC/prevDefBC are still
-    // undefined and core calls configureVisuals on the very next line)
+    // default ring/background colors in sync right here too, skipping when
+    // already inside TokenRing#configure (which calls configureVisuals next).
     syncTopLayerBit(ring);
-    if ((prevDefRC !== undefined || prevDefBC !== undefined)
+    if (!ringsInConfigure.has(ring)
       && (ring.defaultRingColorLittleEndian !== prevDefRC
         || ring.defaultBackgroundColorLittleEndian !== prevDefBC)) {
       ring.configureVisuals();
@@ -3401,7 +3717,7 @@ function runConfigureSize(ring, options, callOriginal) {
 function ringDataBySize(size, original) {
   const base = original(size);
   if (!isMegaConfigActive()) return base;
-  const picked = pickRingData(currentAllowed(), Number.isFinite(size) ? size : 1);
+  const picked = pickRingData(moduleContext.allowed, Number.isFinite(size) ? size : 1);
   if (picked) return { ...picked.ring, colorBand: foundry.utils.deepClone(picked.ring.colorBand) };
   return base;
 }
@@ -3411,20 +3727,6 @@ function ringDataBySize(size, original) {
  * nothing. Clamp to identity instead; it heals on the next draw. */
 function safeScaleCorrection(scaleCorrection) {
   return Number.isFinite(scaleCorrection) ? scaleCorrection : 1;
-}
-
-/**
- * Lightweight video-subject patches installed early on `init` (and retried on
- * `ready`), independent of canvas atlas activation (`booted`) so PrototypeTokenConfig,
- * `noCanvas: true`, Showstopper, and SUtils work even before `canvasReady` or if
- * the combined atlas fails to boot.
- */
-function applyDerivedSubjectVideo(doc) {
-  if (!doc?.ring?.enabled || !doc.ring.subject || doc._source?.ring?.subject?.texture) return;
-  const sv = getEffectiveSubjectVideo(doc);
-  if (sv && hasVideoExtension(sv)) {
-    doc.ring.subject.texture = sv;
-  }
 }
 
 function installEarlyVideoLibWrapperPatches() {
@@ -3437,9 +3739,15 @@ function installEarlyVideoLibWrapperPatches() {
     if (foundry.canvas?.placeables?.tokens?.TokenRing?.prototype) {
       const base = "foundry.canvas.placeables.tokens.TokenRing";
       reg(`${base}.prototype.configure`, function (wrapped, mesh) {
-        const result = wrapped(mesh);
-        applySubjectVideo(this, mesh);
-        return result;
+        ringsInConfigure.add(this);
+        try {
+          applyDerivedSubjectVideo(this.token?.document, { origDoc: previewOrigDoc(this.token) });
+          const result = wrapped(mesh);
+          applySubjectVideo(this, mesh);
+          return result;
+        } finally {
+          ringsInConfigure.delete(this);
+        }
       }, "WRAPPER");
 
       reg(`${base}.prototype.clear`, function (wrapped, ...args) {
@@ -3451,7 +3759,9 @@ function installEarlyVideoLibWrapperPatches() {
     if (foundry.documents?.TokenDocument?.prototype) {
       reg("foundry.documents.TokenDocument.prototype.hasDistinctSubjectTexture", function (wrapped) {
         const base = wrapped();
-        const sv = getEffectiveSubjectVideo(this);
+        const origDoc = previewOrigDoc(this);
+        if ((this.hidden || origDoc?.hidden) && !game.user?.isGM) return base;
+        const sv = getEffectiveSubjectVideo(this, { aeActor: origDoc ? actorOf(origDoc) : undefined });
         if (sv && hasVideoExtension(sv)) return true;
         return base;
       }, "WRAPPER");
@@ -3473,6 +3783,15 @@ function installEarlyVideoLibWrapperPatches() {
 
     if (foundry.data?.ClientDatabaseBackend?.prototype) {
       reg("foundry.data.ClientDatabaseBackend.prototype._updateDocuments", function (wrapped, documentClass, operation, user) {
+        const docName = documentClass?.documentName;
+        if (operation?.pack && (docName === "Actor" || docName === "Scene")) {
+          return preloadCompendiumUpdateDocs(documentClass, operation)
+            .catch(() => {})
+            .then(() => {
+              rewriteSubjectVideoOperation(documentClass, operation, "updates");
+              return wrapped(documentClass, operation, user);
+            });
+        }
         rewriteSubjectVideoOperation(documentClass, operation, "updates");
         return wrapped(documentClass, operation, user);
       }, "WRAPPER");
@@ -3491,39 +3810,112 @@ function installEarlyVideoLibWrapperPatches() {
   }
 }
 
+function syncDerivedSubjectVideosNow() {
+  try {
+    for (const a of game.actors ?? []) {
+      if (a?.prototypeToken) applyDerivedSubjectVideo(a.prototypeToken);
+    }
+    for (const s of game.scenes ?? []) {
+      for (const t of s?.tokens ?? []) applyDerivedSubjectVideo(t);
+    }
+  } catch { /* noop */ }
+}
+
 function installEarlyVideoPatches() {
   if (earlyVideoPatchesInstalled) return;
   if (typeof globalThis.libWrapper?.register !== "function") return;
   try {
     installEarlyVideoLibWrapperPatches();
     earlyVideoPatchesInstalled = true;
+    // If patches registered after Game#initializeDocuments() (setup/ready fallback),
+    // backfill derived subjectVideo on already-initialized actors & scene tokens.
+    if (game?.actors?.size || game?.scenes?.size) syncDerivedSubjectVideosNow();
     console.log(`${MODULE_ID} | early video patches installed via libWrapper`);
   } catch (e) {
     console.error(`${MODULE_ID} | early video libWrapper registration failed`, e);
   }
 }
 
+Hooks.once("init", installEarlyVideoPatches);
 Hooks.once("setup", installEarlyVideoPatches);
 Hooks.once("ready", installEarlyVideoPatches);
 
+function stripEmptyRingFlagOnCreate(doc, prefix = "") {
+  const container = prefix ? doc?._source?.[prefix] : doc?._source;
+  const ownRing = foundry.utils.getProperty(container, FLAG_PATH);
+  if (ownRing === undefined || normalizeRingValue(ownRing) !== "") return;
+  const ForcedDeletion = globalThis.foundry?.data?.operators?.ForcedDeletion;
+  if (typeof ForcedDeletion !== "function") return;
+  const modObj = container?.flags?.[MODULE_ID];
+  const onlyRingKey = Boolean(
+    modObj && typeof modObj === "object"
+    && Object.keys(modObj).every(k => k === "ringAppearance")
+  );
+  const delPath = onlyRingKey
+    ? (prefix ? `${prefix}.flags.${MODULE_ID}` : `flags.${MODULE_ID}`)
+    : (prefix ? `${prefix}.${FLAG_PATH}` : FLAG_PATH);
+  doc.updateSource({ [delPath]: new ForcedDeletion() });
+}
+
 // Backstop for other modules mutating `ring.subject.texture` inside preUpdate/preCreate hooks
-Hooks.on("preUpdateToken", (doc, changes) => {
-  rewriteSubjectVideoInPayload(changes, { doc, isCreate: false });
+Hooks.on("preUpdateToken", (doc, changes, options) => {
+  const nonRecursive = options?.recursive === false;
+  rewriteSubjectVideoInPayload(changes, { doc, isCreate: nonRecursive, preserveExistingFlags: nonRecursive && Boolean(doc) });
+  rewriteEmptyRingAppearanceInPayload(changes, { doc, isCreate: nonRecursive, preserveRoot: nonRecursive });
 });
-Hooks.on("preUpdateActor", (actor, changes) => {
-  rewriteSubjectVideoInPayload(changes, { prefix: "prototypeToken", doc: actor?.prototypeToken ?? null, isCreate: false });
+Hooks.on("preUpdateActor", (actor, changes, options) => {
+  const proto = actor?.prototypeToken ?? null;
+  const nonRecursive = options?.recursive === false;
+  rewriteSubjectVideoInPayload(changes, { prefix: "prototypeToken", doc: proto, isCreate: nonRecursive });
+  rewriteEmptyRingAppearanceInPayload(changes, { prefix: "prototypeToken", doc: proto, isCreate: nonRecursive, preserveRoot: nonRecursive });
+});
+Hooks.on("preUpdateScene", (scene, changes, options) => {
+  const { tokens: rawTokens, replaced } = extractSceneTokensUpdate(changes);
+  const tokensReplaced = options?.recursive === false || replaced;
+  if (!Array.isArray(rawTokens)) return;
+  for (const tok of rawTokens) {
+    if (!tok || typeof tok !== "object") continue;
+    const existingDoc = (!tokensReplaced && tok?._id) ? (scene?.tokens?.get?.(tok._id) ?? null) : null;
+    const tokCreate = tokensReplaced || !existingDoc;
+    rewriteSubjectVideoInPayload(tok, { doc: existingDoc, isCreate: tokCreate });
+    rewriteEmptyRingAppearanceInPayload(tok, { doc: existingDoc, isCreate: tokCreate });
+  }
+});
+Hooks.on("preCreateScene", (scene) => {
+  for (const tokDoc of scene?.tokens ?? []) {
+    if (typeof tokDoc?.updateSource !== "function") continue;
+    const srcVal = tokDoc._source?.ring?.subject?.texture;
+    if (typeof srcVal === "string" && hasVideoExtension(srcVal)) {
+      tokDoc.updateSource({ "ring.subject.texture": null, [SUBJECT_VIDEO_FLAG_PATH]: srcVal.trim() });
+    }
+    stripEmptyRingFlagOnCreate(tokDoc);
+  }
 });
 Hooks.on("preCreateToken", (doc, data) => {
-  const found = findPayloadPath(data, ["ring", "subject", "texture"]);
-  if (found && typeof found.value === "string" && hasVideoExtension(found.value)) {
-    doc.updateSource({ "ring.subject.texture": null, [SUBJECT_VIDEO_FLAG_PATH]: found.value.trim() });
+  const srcVal = doc?._source?.ring?.subject?.texture;
+  if (typeof srcVal === "string" && hasVideoExtension(srcVal)) {
+    doc.updateSource({ "ring.subject.texture": null, [SUBJECT_VIDEO_FLAG_PATH]: srcVal.trim() });
+  } else if (srcVal == null) {
+    const found = findPayloadPath(data, ["ring", "subject", "texture"], { unwrapReplacement: true });
+    const rawVal = found ? unwrapOperatorValue(found.value) : undefined;
+    if (typeof rawVal === "string" && hasVideoExtension(rawVal)) {
+      doc.updateSource({ "ring.subject.texture": null, [SUBJECT_VIDEO_FLAG_PATH]: rawVal.trim() });
+    }
   }
+  stripEmptyRingFlagOnCreate(doc);
 });
 Hooks.on("preCreateActor", (actor, data) => {
-  const found = findPayloadPath(data, ["prototypeToken", "ring", "subject", "texture"]);
-  if (found && typeof found.value === "string" && hasVideoExtension(found.value)) {
-    actor.updateSource({ "prototypeToken.ring.subject.texture": null, [`prototypeToken.${SUBJECT_VIDEO_FLAG_PATH}`]: found.value.trim() });
+  const srcVal = actor?._source?.prototypeToken?.ring?.subject?.texture;
+  if (typeof srcVal === "string" && hasVideoExtension(srcVal)) {
+    actor.updateSource({ "prototypeToken.ring.subject.texture": null, [`prototypeToken.${SUBJECT_VIDEO_FLAG_PATH}`]: srcVal.trim() });
+  } else if (srcVal == null) {
+    const found = findPayloadPath(data, ["prototypeToken", "ring", "subject", "texture"], { unwrapReplacement: true });
+    const rawVal = found ? unwrapOperatorValue(found.value) : undefined;
+    if (typeof rawVal === "string" && hasVideoExtension(rawVal)) {
+      actor.updateSource({ "prototypeToken.ring.subject.texture": null, [`prototypeToken.${SUBJECT_VIDEO_FLAG_PATH}`]: rawVal.trim() });
+    }
   }
+  stripEmptyRingFlagOnCreate(actor, "prototypeToken");
 });
 
 function installLibWrapperPatches() {
@@ -3628,13 +4020,20 @@ async function activateFlow() {
     }
 
     // Clean slate for retry after a previously failed activation attempt.
+    if (atlasSheet?.data?.frames) {
+      for (const key of Object.keys(atlasSheet.data.frames)) clearPixiFrameCache(key);
+    }
     failedSheets.delete(worldConfigId);
+    failedTopImages.clear();
     materialized.clear();
     sheetSlots.clear();
     bakedVariantsCache.clear();
+    bakedTopVariants.clear();
     pendingSlots.clear();
+    pendingTopVariants.clear();
     deferredFrameTextures.clear();
     stagedTextures.clear();
+    stagedStrips.clear();
 
     createAtlas();
 
@@ -3646,7 +4045,12 @@ async function activateFlow() {
     }
 
     installPatches();
-    if (!featureOK) return;
+    if (!featureOK || !wrappersInstalled) {
+      if (featureOK && !wrappersInstalled) {
+        ui.notifications.warn(game.i18n.localize("MRINGS.WarnBuildFailed"));
+      }
+      return;
+    }
 
     const topOK = topLayerClasses ? topLayerClasses.TopRingSamplerShader.ensurePlugin() : false;
     CONFIG.Token.ring.useConfig(MEGA_ID);
@@ -3668,7 +4072,18 @@ async function activateFlow() {
     }
 
     booted = true;
+    if (!pendingSheets.has(worldConfigId) && !variantJobs.has(worldConfigId) && !overlayRetryJobs.has(worldConfigId)) {
+      releasePackTopImages(worldConfigId);
+      releaseSourceTexture(worldConfigId);
+    }
     registerDaeIntegration(); // belt & braces if dae.ready raced ahead of us
+    // Inject the ring picker into any TokenConfig / PrototypeTokenConfig opened
+    // while activation was still in flight.
+    for (const app of foundry.applications?.instances?.values?.() ?? []) {
+      if (app?.element?.querySelector?.('[name="ring.subject.texture"]')) {
+        retryInject(app, app.element);
+      }
+    }
     // Tokens drawn before activation still hold native UVs and the native
     // ring shader: switch them onto the combined atlas (and world fallback
     // while custom packs download) immediately, then kick off bakes for all
@@ -3679,7 +4094,10 @@ async function activateFlow() {
     console.error(`${MODULE_ID} | activation failed`, e);
     ui.notifications.warn(game.i18n.localize("MRINGS.WarnBuildFailed"));
   } finally {
-    if (!booted && featureOK) activationStarted = false;
+    if (!booted) {
+      cleanupUnbootedAtlas();
+      if (featureOK) activationStarted = false;
+    }
   }
 }
 
@@ -3718,32 +4136,76 @@ function refreshActorTokens(actor, reason) {
 
 /** Fast check whether an actor currently carries any ActiveEffect touching ringAppearance. */
 function actorHasAnyRingEffect(actor) {
+  return containerHasMatchingEffect(actor, effectTouchesRing);
+}
+
+/**
+ * True when `actor` itself OR any dependent unlinked token's `ActorDelta` on the
+ * active scene (across all levels) carries an effect matching `pred`. Inspects
+ * `_source.delta` when `doc.isLazyDelta` so lazy deltas are never eagerly materialized.
+ */
+function actorOrDependentsHasEffect(actor, pred) {
   if (!actor) return false;
-  if (actor.effects?.size) {
-    for (const e of actor.effects) {
-      if (effectTouchesRing(e)) return true;
-    }
-  }
-  if (actor.items?.size) {
-    for (const item of actor.items) {
-      if (item?.effects?.size && itemCarriesRingEffect(item)) return true;
-    }
+  if (containerHasMatchingEffect(actor, pred)) return true;
+  if (actor.isToken) return false;
+  const sceneDocs = typeof canvas !== "undefined" ? canvas?.scene?.tokens : null;
+  const docs = sceneDocs
+    ? [...sceneDocs].filter(d => d && d.actorId === actor.id && !d.actorLink)
+    : tokensOfActor(actor).map(t => tokenDocOf(t)).filter(d => d && !d.actorLink);
+  for (const doc of docs) {
+    const deltaContainer = doc.isLazyDelta
+      ? doc._source?.delta
+      : (doc.delta?.syntheticActor ?? doc.delta ?? doc._source?.delta);
+    if (containerHasMatchingEffect(deltaContainer, pred)) return true;
   }
   return false;
+}
+
+/** Sync subjectVideo on open TokenConfig preview clones matching `matchFn(clone)`. */
+function syncConfigPreviewSubjectVideos(matchFn) {
+  for (const clone of canvas.tokens?._configPreview?.children ?? []) {
+    if (clone?._previewType !== "config" || clone.destroyed) continue;
+    if (!matchFn(clone)) continue;
+    if (clone.hasDynamicRing && clone.ring && clone.mesh && !clone.mesh.destroyed) {
+      const cdoc = clone.document;
+      const origDoc = previewOrigDoc(clone);
+      const aeActor = origDoc ? actorOf(origDoc) : undefined;
+      if (getEffectiveSubjectVideo(cdoc, { aeActor }) || clone.isVideo || hasSubjectVideoState(clone)
+        || hasVideoExtension(cdoc?.ring?.subject?.texture)) {
+        applySubjectVideo(clone.ring, clone.mesh);
+      }
+    }
+  }
 }
 
 /** Check every placed token on the scene for an effective-pack change (e.g.
  * when a temporary ActiveEffect expires on combat/time advance). */
 function syncSceneTokenRings(reason) {
-  if (!booted || !canvas.scene) return;
+  if (!canvas.scene) return;
   const isEffectCheck = reason === "effect duration check";
+  if (!booted) {
+    if (!isEffectCheck) return;
+    for (const t of canvas.tokens?.placeables ?? []) {
+      const doc = tokenDocOf(t);
+      if (t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed
+        && (hasSubjectVideoState(t) || getEffectiveSubjectVideo(doc) || hasVideoExtension(doc?.ring?.subject?.texture))) {
+        applySubjectVideo(t.ring, t.mesh);
+      }
+    }
+    syncConfigPreviewSubjectVideos(() => true);
+    return;
+  }
   let changed = false;
   for (const t of canvas.tokens?.placeables ?? []) {
     if (!ringShown(t) && !lastPackOf.has(t)) continue;
     if (isEffectCheck) {
       const doc = tokenDocOf(t);
+      if (t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed
+        && (hasSubjectVideoState(t) || getEffectiveSubjectVideo(doc) || hasVideoExtension(doc?.ring?.subject?.texture))) {
+        applySubjectVideo(t.ring, t.mesh);
+      }
       // Skip tokens that have no ring-modifying effects and aren't currently showing an effect override
-      const actor = doc?.isLazyDelta ? doc.baseActor : actorOf(doc);
+      const actor = actorOf(doc);
       if (!actorHasAnyRingEffect(actor)) {
         const stored = storedRingValue(doc) || worldConfigId;
         if (lastPackOf.has(t) && lastPackOf.get(t) === stored) continue;
@@ -3753,77 +4215,52 @@ function syncSceneTokenRings(reason) {
     changed = true;
     scheduleTokenRefresh(t, { force: true });
   }
+  if (isEffectCheck) syncConfigPreviewSubjectVideos(() => true);
   if (changed) scheduleEviction(reason);
-}
-
-/** Whether a document diff touches this module's flags (set or delete). */
-function diffTouchesModuleFlags(flagsDiff) {
-  return !!flagsDiff && Object.keys(flagsDiff).some(k => k.replace(/^-=/, "") === MODULE_ID);
-}
-
-function diffTouchesSubjectVideo(flagsDiff) {
-  if (!flagsDiff) return false;
-  if (`-=${MODULE_ID}` in flagsDiff) return true;
-  const mod = flagsDiff[MODULE_ID];
-  if (!mod || typeof mod !== "object") return false;
-  return Object.keys(mod).some(k => k.replace(/^-=/, "") === "subjectVideo");
-}
-
-function diffTouchesRingAppearance(flagsDiff) {
-  if (!flagsDiff) return false;
-  if (`-=${MODULE_ID}` in flagsDiff) return true;
-  const mod = flagsDiff[MODULE_ID];
-  if (!mod || typeof mod !== "object") return false;
-  return Object.keys(mod).some(k => k.replace(/^-=/, "") === "ringAppearance");
-}
-
-function syncSubjectVideoOnTokenUpdate(t, options) {
-  if (!t || t.destroyed || !t.hasDynamicRing || !t.ring || !t.mesh || t.mesh.destroyed) return;
-  // When a texture transition animation is in flight, do NOT swap or destroy
-  // `t.mesh.texture` synchronously (core uses it as the "from" frame). Wait
-  // until the transition finishes, then reconcile video state.
-  const animName = options?.animation?.name || t.animationName;
-  const anim = (options?.animate !== false && animName)
-    ? foundry.canvas?.animation?.CanvasAnimation?.getAnimation?.(animName)
-    : null;
-  if (anim?.promise) {
-    anim.promise.finally(() => {
-      if (!t.destroyed && t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
-        applySubjectVideo(t.ring, t.mesh);
-      }
-    });
-    return;
-  }
-  applySubjectVideo(t.ring, t.mesh);
 }
 
 Hooks.on("updateToken", (doc, changed, options) => {
   if (!changed || !canvas.scene || (doc?.parent && doc.parent !== canvas.scene)) return;
-  const videoFlagTouched = diffTouchesSubjectVideo(changed.flags);
+  const videoFlagTouched = diffTouchesModuleFlag(changed.flags, "subjectVideo");
   const hiddenChanged = "hidden" in changed;
   const t = canvas.tokens?.get(doc.id);
 
   // Handle player visibility toggle for video decoders even if the combined atlas is not booted
-  if (hiddenChanged && !game.user?.isGM && t && t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
-    if (getEffectiveSubjectVideo(doc) || t.isVideo || subjectVideoState.has(t)) {
+  if (hiddenChanged && !game.user?.isGM) {
+    if (t && t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed
+      && (getEffectiveSubjectVideo(doc) || t.isVideo || hasSubjectVideoState(t) || hasVideoExtension(doc?.ring?.subject?.texture))) {
       applySubjectVideo(t.ring, t.mesh);
     }
+    syncConfigPreviewSubjectVideos(c => c._original === t || c.document?.id === doc.id);
+  }
+
+  const ringToggled = foundry.utils.hasProperty(changed, "ring.enabled")
+    || isForcedReplacement(changed?.ring)
+    || isForcedDeletion(changed?.ring);
+  const actorSwapped = "actorId" in changed || "actorLink" in changed;
+  const deltaTouched = "delta" in changed;
+  if (t && ringToggled && t.hasDynamicRing !== Boolean(doc.ring?.enabled)) {
+    // Core Token#_onUpdate checks `"enabled" in changed.ring`, which is false for
+    // ForcedReplacement({}) / ForcedDeletion resetting ring.enabled true -> false.
+    t.renderFlags?.set?.({ redraw: true });
   }
 
   if (!booted) {
-    if (videoFlagTouched && t) syncSubjectVideoOnTokenUpdate(t, options);
+    if (videoFlagTouched || ringToggled || actorSwapped || deltaTouched) {
+      if (t && (videoFlagTouched || ringToggled || deltaTouched)) syncSubjectVideoOnTokenUpdate(t, options);
+      syncConfigPreviewSubjectVideos(c => c._original === t || c.document?.id === doc.id);
+    }
     return;
   }
 
   const resized = "width" in changed || "height" in changed;
-  const ringFlagTouched = diffTouchesRingAppearance(changed.flags);
-  const ringToggled = foundry.utils.hasProperty(changed, "ring.enabled");
-  const actorSwapped = "actorId" in changed || "actorLink" in changed;
-  if (!resized && !ringFlagTouched && !videoFlagTouched && !ringToggled && !actorSwapped) return;
+  const ringFlagTouched = diffTouchesModuleFlag(changed.flags, "ringAppearance");
+  if (!resized && !ringFlagTouched && !videoFlagTouched && !ringToggled && !actorSwapped && !deltaTouched) return;
 
   // Video-only flag change does not affect the ring atlas budget at all
-  if (videoFlagTouched && !resized && !ringFlagTouched && !ringToggled && !actorSwapped) {
+  if (videoFlagTouched && !resized && !ringFlagTouched && !ringToggled && !actorSwapped && !deltaTouched) {
     if (t) syncSubjectVideoOnTokenUpdate(t, options);
+    syncConfigPreviewSubjectVideos(c => c._original === t || c.document?.id === doc.id);
     return;
   }
 
@@ -3831,26 +4268,65 @@ Hooks.on("updateToken", (doc, changed, options) => {
   // variants, shrink frees the frames and density the token no longer needs
   scheduleEviction("token ring changed");
   if (resized && t) {
-    // Core animates width/height over 1000ms (past EVICT_DEBOUNCE_MS) under
-    // `movementAnimationPromise` (v14) / `animationName` (v13); re-run
-    // eviction once the animation settles so any intermediate size variants
-    // held during the transition are reclaimed promptly.
-    const animPromise = t.movementAnimationPromise
-      ?? foundry.canvas?.animation?.CanvasAnimation?.getAnimation?.(t.animationName)?.promise;
-    animPromise?.finally?.(() => scheduleEviction("token resize finished"));
+    // Core animates width/height over 1000ms (past EVICT_DEBOUNCE_MS); re-run
+    // eviction once the animation settles so intermediate variants are reclaimed.
+    t.movementAnimationPromise?.finally?.(() => scheduleEviction("token resize finished"));
   }
   // Core redraws on size/ring toggles itself; a changed ring choice is
   // invisible to core and needs an explicit redraw
+  if (videoFlagTouched || deltaTouched || ringToggled || actorSwapped) {
+    if (t && (videoFlagTouched || deltaTouched || ringToggled)) syncSubjectVideoOnTokenUpdate(t, options);
+    syncConfigPreviewSubjectVideos(c => c._original === t || c.document?.id === doc.id);
+  }
   if (t) {
-    if (videoFlagTouched) syncSubjectVideoOnTokenUpdate(t, options);
-    scheduleTokenRefresh(t, { force: ringFlagTouched || actorSwapped });
+    scheduleTokenRefresh(t, { force: ringFlagTouched || actorSwapped || deltaTouched });
   }
 });
 
 Hooks.on("updateActor", (actor, changed) => {
+  const protoChanged = changed?.prototypeToken;
+  const fullReplace = isForcedReplacement(protoChanged) || isForcedDeletion(protoChanged);
+  // Core's Actor#_onUpdate runs PrototypeTokenConfig#_previewChanges recursively,
+  // leaving omitted module flags on open app._preview + DOM after Assign Token or
+  // any non-recursive prototypeToken replacement on local or remote clients.
+  if (fullReplace) syncPrototypeConfigWindows(actor);
+  // Direct Actor / ActorDelta updates to embedded `effects` or `items` (including
+  // `_tombstone` removals and ForcedReplacement) fire `updateActor` without
+  // `*ActiveEffect` or `*Item` hooks.
+  const embeddedChanged = Boolean(changed && (
+    "effects" in changed || "items" in changed
+    || "==effects" in changed || "-=effects" in changed
+    || "==items" in changed || "-=items" in changed
+  ));
+  if (embeddedChanged) {
+    scheduleActorEffectSync(actor, {
+      ringReason: booted ? "actor effects updated" : null,
+      syncVideo: true
+    });
+  } else if (changed && Object.keys(changed).some(k => k !== "_id" && k !== "prototypeToken")) {
+    // Actor state updates (e.g. HP crossing a dnd5e 6.x FiltersField threshold)
+    // can flip effect-level or per-change conditions on the actor or on dependent
+    // unlinked tokens' ActorDeltas without firing updateActiveEffect.
+    const hasRingFx = booted && actorOrDependentsHasEffect(actor, effectTouchesRing);
+    const hasVideoFx = actorOrDependentsHasEffect(actor, effectTouchesSubjectVideo);
+    if (hasRingFx || hasVideoFx) {
+      scheduleActorEffectSync(actor, {
+        ringReason: hasRingFx ? "actor state updated" : null,
+        syncVideo: hasVideoFx
+      });
+    }
+  }
   if (!booted) return;
-  if (!diffTouchesRingAppearance(changed?.prototypeToken?.flags)) return;
+  const ringTouched = fullReplace
+    || diffTouchesModuleFlag(protoChanged?.flags, "ringAppearance");
+  if (!ringTouched) return;
   refreshActorTokens(actor, "prototype ring changed");
+});
+
+Hooks.on("deleteActor", (actor) => {
+  if (!actor || actor.pack) return;
+  refreshActorSubjectVideos(actor);
+  if (booted) refreshActorTokens(actor, "actor deleted");
 });
 
 Hooks.on("createToken", (doc) => {
@@ -3883,6 +4359,8 @@ Hooks.on("deleteToken", (doc) => {
 Hooks.on("canvasTearDown", () => {
   clearTimeout(evictDebounce);
   evictDebounce = null;
+  pendingActorEffectSync.clear();
+  lastRenderedPackByDoc.clear();
   destroyAllSubjectVideos();
 });
 Hooks.on("canvasInit", () => {
@@ -3891,6 +4369,7 @@ Hooks.on("canvasInit", () => {
   // A new scene or level is a natural point to retry previously failed packs —
   // clear before TokensLayer#_draw() so tokens on the new level can bake them.
   for (const id of [...failedSheets.keys()]) if (sheetSources.has(id)) failedSheets.delete(id);
+  failedTopImages.clear();
   // Make sure the virtual spritesheet is pinned in PIXI cache + promiseCache
   // before Canvas##loadTextures runs TextureLoader.loadSceneTextures().
   ensureAtlasActive();
@@ -3903,17 +4382,21 @@ Hooks.on("canvasDraw", () => {
 });
 Hooks.on("canvasReady", () => {
   if (!booted) return;
+  flushPendingRetiredDestroys();
   // Guard against any token whose ring UVs were captured before a mid-draw
   // atlas commit swapped the base texture generation.
   syncStaleTokenRings();
   scheduleEviction("scene ready");
 });
 // A closed config window takes its preview clone (and the pack it previewed) along
-Hooks.on("closeTokenConfig", () => scheduleEviction("token config closed"));
+Hooks.on("closeTokenConfig", (app) => {
+  stopRetryInject(app);
+  closeRingGalleryForApp(app);
+  scheduleEviction("token config closed");
+});
 Hooks.on("closePrototypeTokenConfig", (app) => {
-  // PrototypeTokenConfig's "Assign Token" action updates `actor.prototypeToken`
-  // with `{noHook: true}` (suppressing `updateActor`), so sync the actor's
-  // placed tokens here as well.
+  stopRetryInject(app);
+  closeRingGalleryForApp(app);
   const actor = configActor(app, configDocument(app));
   if (actor) refreshActorTokens(actor, "prototype config closed");
   else scheduleEviction("token config closed");
@@ -3930,21 +4413,84 @@ function effectActor(effect) {
   return null;
 }
 
+function refreshActorSubjectVideos(actor) {
+  for (const t of tokensOfActor(actor)) {
+    if (t && !t.destroyed && t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
+      if (getEffectiveSubjectVideo(t.document) || t.isVideo || hasSubjectVideoState(t)
+        || hasVideoExtension(t.document?.ring?.subject?.texture)) {
+        applySubjectVideo(t.ring, t.mesh);
+      }
+    }
+  }
+  syncConfigPreviewSubjectVideos(c => {
+    const mdoc = previewOrigDoc(c) ?? c.document;
+    const mactor = c._original?.actor ?? c.actor;
+    return actor?.isToken
+      ? mdoc?.id === actor.token?.id
+      : (actor?.id && mdoc?.actorId === actor.id) || mactor === actor;
+  });
+}
+
+// Defer effect/item token refreshes by one microtask because Foundry v14 fires
+// `create|update|deleteActiveEffect|Item` hooks BEFORE `_dispatchDescendantDocumentEvents`
+// updates materialized unlinked tokens' `syntheticActor` via `delta.updateSyntheticActor()`.
+const pendingActorEffectSync = new Map(); // Actor -> { ringReason, syncVideo }
+let actorEffectSyncQueued = false;
+
+function scheduleActorEffectSync(actor, { ringReason = null, syncVideo = false } = {}) {
+  if (!actor || (!ringReason && !syncVideo)) return;
+  let entry = pendingActorEffectSync.get(actor);
+  if (!entry) {
+    entry = { ringReason: null, syncVideo: false };
+    pendingActorEffectSync.set(actor, entry);
+  }
+  if (ringReason) entry.ringReason = ringReason;
+  if (syncVideo) entry.syncVideo = true;
+  if (actorEffectSyncQueued) return;
+  actorEffectSyncQueued = true;
+  queueMicrotask(() => {
+    actorEffectSyncQueued = false;
+    const batch = [...pendingActorEffectSync.entries()];
+    pendingActorEffectSync.clear();
+    if (!canvas.scene || canvas.loading) return;
+    for (const [act, req] of batch) {
+      if (req.syncVideo) refreshActorSubjectVideos(act);
+      if (booted && req.ringReason) refreshActorTokens(act, req.ringReason);
+    }
+  });
+}
+
 for (const hook of ["createActiveEffect", "deleteActiveEffect"]) {
   Hooks.on(hook, (effect) => {
-    if (!booted || !effectTouchesRing(effect)) return;
-    refreshActorTokens(effectActor(effect), hook === "createActiveEffect" ? "effect added" : "effect removed");
+    const actor = effectActor(effect);
+    if (!actor) return;
+    // Unrelated status/effect changes (e.g. bloodied/poisoned/antimagic/dependentOrigin)
+    // can flip conditional or suppressed ring/video effects on the actor or dependent deltas.
+    const syncVideo = effectTouchesSubjectVideo(effect)
+      || actorOrDependentsHasEffect(actor, effectTouchesSubjectVideo);
+    const ringReason = (booted && (effectTouchesRing(effect)
+      || actorOrDependentsHasEffect(actor, effectTouchesRing)))
+      ? (hook === "createActiveEffect" ? "effect added" : "effect removed")
+      : null;
+    scheduleActorEffectSync(actor, { ringReason, syncVideo });
   });
 }
 
 Hooks.on("updateActiveEffect", (effect, changes) => {
-  if (!booted) return;
-  const touchesRing =
-    effectTouchesRing(effect) ||
-    foundry.utils.hasProperty(changes ?? {}, "system.changes") ||
-    foundry.utils.hasProperty(changes ?? {}, "changes");
-  if (!touchesRing) return;
-  refreshActorTokens(effectActor(effect), "effect updated");
+  const actor = effectActor(effect);
+  if (!actor) return;
+  const changesTouched = foundry.utils.hasProperty(changes ?? {}, "system.changes")
+    || isForcedReplacement(changes?.system)
+    || isForcedDeletion(changes?.system);
+  const syncVideo = effectTouchesSubjectVideo(effect)
+    || changesTouched
+    || actorOrDependentsHasEffect(actor, effectTouchesSubjectVideo);
+  const ringReason = (booted && (effectTouchesRing(effect)
+    || changesTouched
+    || actorOrDependentsHasEffect(actor, effectTouchesRing)))
+    ? "effect updated"
+    : null;
+  scheduleActorEffectSync(actor, { ringReason, syncVideo });
 });
 
 // Item-transferred effects: adding/removing the item, or a system toggling
@@ -3954,14 +4500,57 @@ function itemCarriesRingEffect(item) {
   return false;
 }
 
+function itemCarriesSubjectVideoEffect(item) {
+  for (const effect of item?.effects ?? []) if (effectTouchesSubjectVideo(effect)) return true;
+  return false;
+}
+
 for (const hook of ["createItem", "updateItem", "deleteItem"]) {
-  Hooks.on(hook, (item) => {
-    if (!booted) return;
+  Hooks.on(hook, (item, changed) => {
     const actor = item?.parent;
-    if (actor?.documentName !== "Actor" || !itemCarriesRingEffect(item)) return;
-    refreshActorTokens(actor, `item ${hook.replace("Item", "").toLowerCase()}d`);
+    if (actor?.documentName !== "Actor") return;
+    // Direct `item.update({ effects: ... })` (incl. non-recursive or `==`/`-=`)
+    // mutates embedded effects without firing `*ActiveEffect` or `updateActor`.
+    const effectsChanged = hook === "updateItem" && Boolean(changed && (
+      "effects" in changed || "==effects" in changed || "-=effects" in changed
+    ));
+    const syncVideo = effectsChanged
+      || itemCarriesSubjectVideoEffect(item)
+      || actorOrDependentsHasEffect(actor, effectTouchesSubjectVideo);
+    const ringReason = (booted && (effectsChanged
+      || itemCarriesRingEffect(item)
+      || actorOrDependentsHasEffect(actor, effectTouchesRing)))
+      ? `item ${hook.replace("Item", "").toLowerCase()}d`
+      : null;
+    scheduleActorEffectSync(actor, { ringReason, syncVideo });
   });
 }
+
+// ActorDelta#restore() / #delete() dispatches `deleteActorDelta` (not
+// `deleteActiveEffect` / `updateToken`), reverting an unlinked token's synthetic
+// actor back to its base actor. Defer by one microtask so tokenDoc & delta reset first.
+Hooks.on("deleteActorDelta", (delta) => {
+  const tokenDoc = delta?.parent;
+  if (!tokenDoc || tokenDoc.documentName !== "Token") return;
+  if (!canvas.scene || (tokenDoc.parent && tokenDoc.parent !== canvas.scene)) return;
+  const t = canvas.tokens?.get(tokenDoc.id);
+  queueMicrotask(() => {
+    if (!canvas.scene || canvas.loading) return;
+    if (t && !t.destroyed) {
+      if (t.hasDynamicRing && t.ring && t.mesh && !t.mesh.destroyed) {
+        if (getEffectiveSubjectVideo(t.document) || t.isVideo || hasSubjectVideoState(t)
+          || hasVideoExtension(t.document?.ring?.subject?.texture)) {
+          applySubjectVideo(t.ring, t.mesh);
+        }
+      }
+      if (booted) scheduleTokenRefresh(t, { force: true });
+    }
+    syncConfigPreviewSubjectVideos(c => c._original === t || c.document?.id === tokenDoc.id);
+    // Always schedule eviction (even when the token lives on an inactive level
+    // of a multi-level scene and has no live placeable on the viewed level).
+    if (booted) scheduleEviction("actor delta deleted");
+  });
+});
 
 // Temporary ActiveEffects expire when combat or world time advances without
 // firing updateActiveEffect
@@ -3974,13 +4563,15 @@ for (const hook of ["updateCombat", "deleteCombat", "updateWorldTime"]) {
 /* ------------------------------------------------------------------ */
 
 let daeRegistered = false;
+let daeOptionsWrapped = false;
 
 /**
- * Register `flags.multiple-rings.ringAppearance` as a first-class DAE change key:
- * - appears in DAE's field browser;
- * - its value renders as a <select> of all registered ring packs;
+ * Register `flags.multiple-rings.ringAppearance` and
+ * `token.flags.multiple-rings.ringAppearance` as first-class DAE change keys:
+ * - appear in DAE's field browser;
+ * - value renders as a <select> of all registered ring packs via
+ *   `DAE.systemClass.getOptionsForSpec` (DAE v14's actual options hook);
  * - change mode is forced to "override" (a ring choice is a replacement).
- * `options` is a getter, so packs registered by other modules appear immediately.
  */
 function registerDaeIntegration() {
   if (daeRegistered) return true;
@@ -3991,86 +4582,76 @@ function registerDaeIntegration() {
 
   const label = game.i18n.localize("MRINGS.SelectLabel");
   const description = game.i18n.localize("MRINGS.DAEDescription");
-  const fieldType = foundry?.data?.fields?.StringField
-    ? new foundry.data.fields.StringField()
-    : "string";
+  const fieldType = new foundry.data.fields.StringField();
+  const keys = [FLAG_PATH, TOKEN_FLAG_PATH];
 
-  // DAE v14 introduced ValidSpec.modeName(), string change modes ("override"),
-  // and a 6th `phase` constructor parameter. DAE v13 uses numeric
-  // CONST.ACTIVE_EFFECT_MODES.OVERRIDE (5) and reads internal `_fieldSpec`,
-  // `_label`, `_description` fields directly in DAEActiveEffectConfig.
-  const isV14Dae = typeof ValidSpec.modeName === "function";
-  const forcedMode = isV14Dae
-    ? "override"
-    : (globalThis.CONST?.ACTIVE_EFFECT_MODES?.OVERRIDE ?? 5);
-
-  let specEntry;
-  if (typeof ValidSpec === "function") {
-    specEntry = isV14Dae
-      ? new ValidSpec(FLAG_PATH, fieldType, forcedMode, label, description, "final")
-      : new ValidSpec(FLAG_PATH, fieldType, forcedMode, label, description);
-  } else {
-    specEntry = {
-      _fieldSpec: FLAG_PATH,
-      fieldSpec: FLAG_PATH,
-      _fieldType: fieldType,
-      fieldType,
-      _forcedMode: forcedMode,
-      forcedMode,
-      _label: label,
-      label,
-      _description: description,
-      description,
-      phase: "final"
-    };
-  }
-
-  // Dynamic getter so packs registered by other modules after dae.ready appear
-  // immediately; no-op setter avoids strict-mode throws if anything assigns it.
   const getOptions = () => ({
     "": game.i18n.localize("MRINGS.WorldDefault"),
     ...getRingChoices()
   });
-  Object.defineProperty(specEntry, "options", {
-    configurable: true,
-    enumerable: true,
-    get: getOptions,
-    set() {}
-  });
-  if ("_options" in specEntry) {
-    Object.defineProperty(specEntry, "_options", {
+
+  const specEntries = keys.map((key) => {
+    // Match DAE v14 convention (`DAESystem.js`): `token.*` specs use "final", Actor `flags.*` use "initial".
+    const phase = key === TOKEN_FLAG_PATH ? "final" : "initial";
+    const specEntry = typeof ValidSpec === "function"
+      ? new ValidSpec(key, fieldType, "override", label, description, phase)
+      : { fieldSpec: key, fieldType, forcedMode: "override", label, description, phase };
+    Object.defineProperty(specEntry, "options", {
       configurable: true,
       enumerable: true,
       get: getOptions,
       set() {}
     });
-  }
+    return { key, specEntry };
+  });
 
   let touched = 0;
   for (const specMap of Object.values(actorSpecs)) {
     if (!specMap?.allSpecsObj) continue;
-    specMap.allSpecsObj[FLAG_PATH] = specEntry;
-    if (Array.isArray(specMap.allSpecs) && !specMap.allSpecs.includes(specEntry)) {
-      specMap.allSpecs.push(specEntry);
-    }
-    if (specMap.derivedSpecsObj) {
-      specMap.derivedSpecsObj[FLAG_PATH] = specEntry;
-    }
-    if (Array.isArray(specMap.derivedSpecs) && !specMap.derivedSpecs.includes(specEntry)) {
-      specMap.derivedSpecs.push(specEntry);
+    for (const { key, specEntry } of specEntries) {
+      specMap.allSpecsObj[key] = specEntry;
+      if (Array.isArray(specMap.allSpecs) && !specMap.allSpecs.includes(specEntry)) {
+        specMap.allSpecs.push(specEntry);
+      }
+      if (specMap.derivedSpecsObj) {
+        specMap.derivedSpecsObj[key] = specEntry;
+      }
+      if (Array.isArray(specMap.derivedSpecs) && !specMap.derivedSpecs.includes(specEntry)) {
+        specMap.derivedSpecs.push(specEntry);
+      }
     }
     touched++;
   }
 
+  // DAE v14 populates dropdown options from `daeSystemClass.getOptionsForSpec`
+  // (never reading `ValidSpec#options`), so wrap it via libWrapper.
+  if (!daeOptionsWrapped
+    && typeof globalThis.libWrapper?.register === "function"
+    && typeof globalThis.DAE?.systemClass?.getOptionsForSpec === "function") {
+    try {
+      libWrapper.register(
+        MODULE_ID,
+        "DAE.systemClass.getOptionsForSpec",
+        function (wrapped, spec) {
+          if (spec?.key && isRingEffectKey(spec.key)) return getOptions();
+          return wrapped(spec);
+        },
+        "MIXED"
+      );
+      daeOptionsWrapped = true;
+    } catch (e) {
+      console.warn(`${MODULE_ID} | failed to wrap DAE.systemClass.getOptionsForSpec`, e);
+    }
+  }
+
   try {
-    api.addAutoFields?.([{ name: FLAG_PATH, type: fieldType }]);
+    api.addAutoFields?.(keys.map(name => ({ name, type: fieldType })));
     // localizationMap is a plain object in current DAE ({}), not a Map
-    const locEntry = {
-      name: label,
-      description
-    };
-    if (api.localizationMap instanceof Map) api.localizationMap.set(FLAG_PATH, locEntry);
-    else if (api.localizationMap) api.localizationMap[FLAG_PATH] = locEntry;
+    const locEntry = { name: label, description };
+    for (const key of keys) {
+      if (api.localizationMap instanceof Map) api.localizationMap.set(key, locEntry);
+      else if (api.localizationMap) api.localizationMap[key] = locEntry;
+    }
   } catch (e) {
     console.warn(`${MODULE_ID} | failed to register DAE field metadata`, e);
   }
@@ -4095,110 +4676,40 @@ Hooks.once("dae.ready", () => registerDaeIntegration());
 function configDocument(app) {
   let doc = null;
   try { doc = app?.token ?? null; } catch { doc = null; }
-  doc ??= app?.document ?? app?.object ?? null;
+  doc ??= app?.document ?? null;
   if (doc?.documentName === "Actor") doc = doc.prototypeToken ?? null;
   return doc;
 }
 
 function configActor(app, doc) {
-  try { return app?.actor ?? actorOf(doc); } catch { return actorOf(doc); }
-}
-
-/**
- * Upgrade the native `ring.subject.texture` file-picker in TokenConfig /
- * PrototypeTokenConfig to accept video files (.webm/.mp4) and wire `_processFormData`
- * + live config preview updates. Runs independently of `booted` / `featureOK`.
- */
-function enhanceSubjectVideoPicker(app, element) {
   try {
-    const root = element instanceof HTMLElement ? element : element?.[0] ?? app?.element ?? null;
-    if (!root?.querySelector) return false;
-
-    const doc = configDocument(app);
-
-    // Wrap `_processFormData` BEFORE setting `subjectPicker.value` so any
-    // change/preview validation triggered during injection already routes
-    // video paths into `flags.multiple-rings.subjectVideo`.
-    if (app && typeof app._processFormData === "function" && !app.__mringsProcessFormDataWrapped) {
-      app.__mringsProcessFormDataWrapped = true;
-      const origProcessFormData = app._processFormData.bind(app);
-      app._processFormData = function (event, form, formData) {
-        const submitData = origProcessFormData(event, form, formData);
-        if (submitData && typeof submitData === "object") {
-          const rawSubj = foundry.utils.getProperty(submitData, "ring.subject.texture");
-          if (typeof rawSubj === "string" && hasVideoExtension(rawSubj)) {
-            foundry.utils.setProperty(submitData, SUBJECT_VIDEO_FLAG_PATH, rawSubj.trim());
-            foundry.utils.setProperty(submitData, "ring.subject.texture", null);
-          } else if (rawSubj !== undefined
-            && (hasStoredSubjectVideoFlag(app.document) || hasStoredSubjectVideoFlag(configDocument(app)))) {
-            foundry.utils.setProperty(submitData, `flags.${MODULE_ID}.-=subjectVideo`, null);
-          }
-        }
-        return submitData;
-      };
-    }
-
-    const subjectPicker = root.querySelector('[name="ring.subject.texture"]');
-    if (!subjectPicker) return false;
-
-    if (subjectPicker.getAttribute("type") !== "imagevideo") {
-      subjectPicker.setAttribute("type", "imagevideo");
-      try { subjectPicker.type = "imagevideo"; } catch { /* noop */ }
-    }
-    const currentVideo = getOwnSubjectVideo(doc);
-    if (currentVideo && !subjectPicker.value) {
-      try {
-        subjectPicker.value = currentVideo;
-      } catch {
-        subjectPicker.setAttribute("value", currentVideo);
-      }
-    }
-    if (!subjectPicker.__mringsVideoBound) {
-      subjectPicker.__mringsVideoBound = true;
-      subjectPicker.addEventListener("change", () => {
-        setTimeout(() => {
-          const pickedVal = String(subjectPicker.value ?? "").trim();
-          const loadFn = foundry.canvas?.loadTexture ?? globalThis.loadTexture;
-          const previewToken = app?._preview?.object ?? null;
-          const targetId = doc?.id ?? null;
-          const candidates = previewToken
-            ? [previewToken]
-            : (canvas.tokens?._configPreview?.children ?? []).filter(c => !targetId || c?.document?.id === targetId);
-          for (const t of candidates) {
-            if (!t || t.destroyed || !t.hasDynamicRing || !t.ring || !t.mesh || t.mesh.destroyed) continue;
-            if (pickedVal && !hasVideoExtension(pickedVal) && typeof loadFn === "function") {
-              const getTexFn = foundry.canvas?.getTexture ?? globalThis.getTexture;
-              const cached = typeof getTexFn === "function" ? getTexFn(pickedVal) : null;
-              if (!textureUsable(cached)) {
-                Promise.resolve(loadFn(pickedVal)).then((tex) => {
-                  if (t.destroyed || !t.mesh || t.mesh.destroyed) return;
-                  if (textureUsable(tex)) t.mesh.texture = tex;
-                  t.ring?.configure?.(t.mesh);
-                }).catch(() => {
-                  if (!t.destroyed) t.renderFlags?.set?.({ redraw: true });
-                });
-                continue;
-              }
-            }
-            t.ring.configure(t.mesh);
-          }
-        }, 0);
-      });
-    }
-    return true;
-  } catch (e) {
-    console.warn(`${MODULE_ID} | subject video picker enhance failed`, e);
-    return false;
+    // Prefer `actorOf(previewOrigDoc(doc) ?? doc)` for TokenDocuments so our
+    // orphaned-syntheticActor guard and live ActorDelta match canvas resolution.
+    if (doc?.documentName === "Token") return actorOf(previewOrigDoc(doc) ?? doc);
+    return app?.actor ?? actorOf(doc);
+  } catch {
+    return actorOf(previewOrigDoc(doc) ?? doc);
   }
 }
 
 function injectRingSelect(app, element) {
   try {
-    enhanceSubjectVideoPicker(app, element);
+    enhanceSubjectVideoPicker(app, element, configDocument);
     if (!booted || !featureOK) return false;
-    const root = element instanceof HTMLElement ? element : element?.[0] ?? app?.element ?? null;
+    const root = element instanceof HTMLElement ? element : app?.element ?? null;
     if (!root?.querySelector) return false;
-    if (root.querySelector(`select[name="${FLAG_PATH}"]`)) return true;
+    const existingSelect = root.querySelector(`select[name="${FLAG_PATH}"]`);
+    if (existingSelect) {
+      // Match DocumentSheetV2._onRender: only force-disable on partial renders
+      // when readOnly becomes true (never unlock already-disabled controls).
+      if (app?.isEditable === false) {
+        existingSelect.disabled = true;
+        const existingBtn = existingSelect.closest?.(".form-fields")?.querySelector?.("button.icon");
+        if (existingBtn) existingBtn.disabled = true;
+        closeRingGalleryForApp(app);
+      }
+      return true;
+    }
 
     let ringFieldset = null;
     const ringLegend = game.i18n.localize("TOKEN.RING.SHEET.legend");
@@ -4234,7 +4745,8 @@ function injectRingSelect(app, element) {
     const doc = configDocument(app);
     const currentValue = getOwnRingId(doc) ?? "";
 
-    const choices = getRingChoices({ indexedOnly: true });
+    const entries = getGalleryEntries();
+    const choices = Object.fromEntries(entries.map(e => [e.id, e.label]));
     const select = document.createElement("select");
     select.id = selectId;
     select.name = FLAG_PATH;
@@ -4244,29 +4756,84 @@ function injectRingSelect(app, element) {
     blank.textContent = game.i18n.localize("MRINGS.WorldDefault");
     select.appendChild(blank);
 
-    for (const [id, labelText] of Object.entries(choices)) {
+    const appendOption = (parent, id, labelText) => {
       const opt = document.createElement("option");
       opt.value = id;
       opt.textContent = labelText;
       if (id === currentValue) opt.selected = true;
-      select.appendChild(opt);
+      parent.appendChild(opt);
+    };
+
+    const bySource = new Map();
+    for (const e of entries) {
+      let arr = bySource.get(e.source);
+      if (!arr) { arr = []; bySource.set(e.source, arr); }
+      arr.push(e);
     }
-    if (currentValue && !choices[currentValue]) {
-      const opt = document.createElement("option");
-      opt.value = currentValue;
-      opt.textContent = currentValue;
-      opt.selected = true;
-      select.appendChild(opt);
+    const sortedSources = sortPackSources(bySource.keys());
+
+    for (const sourceLabel of sortedSources) {
+      const group = document.createElement("optgroup");
+      group.label = sourceLabel;
+      for (const e of bySource.get(sourceLabel)) appendOption(group, e.id, e.label);
+      select.appendChild(group);
     }
 
-    fields.appendChild(select);
+    if (currentValue && !choices[currentValue]) {
+      appendOption(select, currentValue, currentValue);
+    }
+
+    const readOnly = app?.isEditable === false;
+    select.disabled = readOnly;
+    if (readOnly) closeRingGalleryForApp(app);
+
+    const isConfigClosing = () => {
+      const states = globalThis.foundry?.applications?.api?.ApplicationV2?.RENDER_STATES;
+      if (states && Number.isFinite(app?.state)) return app.state < states.RENDERING;
+      return app?.rendered === false;
+    };
+
+    const galleryBtn = document.createElement("button");
+    galleryBtn.type = "button";
+    galleryBtn.className = "fa-solid fa-table-cells-large fa-fw icon";
+    const galleryTip = game.i18n.localize("MRINGS.Gallery.OpenTooltip");
+    galleryBtn.dataset.tooltip = galleryTip;
+    galleryBtn.setAttribute("aria-label", galleryTip);
+    galleryBtn.disabled = readOnly;
+    galleryBtn.addEventListener("click", () => {
+      if (galleryBtn.disabled || app?.isEditable === false || isConfigClosing()) return;
+      openRingGallery({
+        ownerApp: app,
+        selectedId: select.value,
+        getEntries: getGalleryEntries,
+        drawBakedThumb: drawBakedRingThumb,
+        onSelect: (pickedId) => {
+          if (isConfigClosing() || app?.isEditable === false) {
+            closeRingGalleryForApp(app);
+            return;
+          }
+          const liveSelect = select.isConnected
+            ? select
+            : app?.element?.querySelector?.(`select[name="${FLAG_PATH}"]`);
+          if (!liveSelect || liveSelect.disabled) return;
+          if (liveSelect.value !== pickedId) {
+            liveSelect.value = pickedId;
+            liveSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+      });
+    });
+
+    fields.append(select, galleryBtn);
     // Pre-bake the chosen pack while the form is still open (the preview
     // clone counts as a wearer, so its size variant is covered), then let the
     // live preview show the new ring immediately — core does not redraw the
     // preview for a flag change on its own. Unapplied choices get reclaimed
     // by the eviction sweep once the window closes.
     select.addEventListener("change", () => {
+      if (select.disabled || isConfigClosing() || app?.isEditable === false) return;
       const pickedId = select.value;
+      syncRingGallerySelection(app, pickedId);
       // Defer past the form's own change handling so the preview clone
       // already carries the new choice when the wearer scan runs
       setTimeout(() => {
@@ -4290,18 +4857,9 @@ function injectRingSelect(app, element) {
         });
       }, 0);
     });
-    // PrototypeTokenConfig's "Assign Token" button replaces `actor.prototypeToken`
-    // using `{noHook: true}`; sync the select value and placed tokens after click.
-    const assignBtn = root.querySelector('[data-action="assignToken"]');
-    if (assignBtn && !assignBtn.__mringsBound) {
-      assignBtn.__mringsBound = true;
-      assignBtn.addEventListener("click", () => {
-        setTimeout(() => {
-          const actor = configActor(app, configDocument(app));
-          if (actor) refreshActorTokens(actor, "prototype token assigned");
-        }, 50);
-      });
-    }
+    // PrototypeTokenConfig's "Assign Token" updates `actor.prototypeToken` as a
+    // non-recursive ForcedReplacement; `updateActor` calls `syncPrototypeConfigWindows`
+    // to sync `app._preview`, form controls, and placed tokens on all clients.
     row.append(label, fields);
 
     // Note when an ActiveEffect currently overrides the choice
@@ -4323,6 +4881,7 @@ function injectRingSelect(app, element) {
       if (anchor && anchor.parentElement === ringFieldset) anchor.before(row);
       else ringFieldset.appendChild(row);
     }
+    syncRingGallerySelection(app, currentValue);
     return true;
   } catch (e) {
     console.warn(`${MODULE_ID} | ring select inject failed`, e);
@@ -4330,38 +4889,124 @@ function injectRingSelect(app, element) {
   }
 }
 
-const observedRoots = new WeakSet();
+function syncPrototypeConfigWindows(actor) {
+  if (!actor) return;
+  const proto = actor.prototypeToken;
+  const nextRing = getOwnRingId(proto) ?? "";
+  const nextVideo = getOwnSubjectVideo(proto);
+  const rawStaticSubject = proto?._source?.ring?.subject?.texture;
+  const nextStaticSubject = typeof rawStaticSubject === "string" ? rawStaticSubject.trim() : "";
+  const nextSubject = nextStaticSubject || nextVideo;
+  for (const app of foundry.applications?.instances?.values?.() ?? []) {
+    if (app?.actor !== actor || !app?.isPrototype) continue;
+    // Sync app._preview so subsequent `render({ parts: ["appearance"] })` (e.g.
+    // toggling randomImg or cycling wildcard art) does not revert to pre-Assign flags.
+    if (app._preview && typeof app._preview.updateSource === "function") {
+      try {
+        const ForcedDeletion = globalThis.foundry?.data?.operators?.ForcedDeletion;
+        const previewPatch = {
+          "ring.subject.texture": proto?._source?.ring?.subject?.texture ?? null
+        };
+        if (nextRing) {
+          previewPatch[FLAG_PATH] = nextRing;
+        } else if (hasStoredModuleFlag(app._preview, "ringAppearance") && typeof ForcedDeletion === "function") {
+          previewPatch[FLAG_PATH] = new ForcedDeletion();
+        }
+        if (nextVideo) {
+          previewPatch[SUBJECT_VIDEO_FLAG_PATH] = nextVideo;
+        } else if (hasStoredModuleFlag(app._preview, "subjectVideo") && typeof ForcedDeletion === "function") {
+          previewPatch[SUBJECT_VIDEO_FLAG_PATH] = new ForcedDeletion();
+        }
+        app._preview.updateSource(previewPatch);
+      } catch { /* noop */ }
+    }
+    const root = app.element;
+    const sel = root?.querySelector?.(`select[name="${FLAG_PATH}"]`);
+    if (sel) {
+      if (nextRing && !Array.from(sel.options).some(o => o.value === nextRing)) {
+        const opt = document.createElement("option");
+        opt.value = nextRing;
+        opt.textContent = nextRing;
+        sel.appendChild(opt);
+      }
+      sel.value = nextRing;
+      syncRingGallerySelection(app, nextRing);
+    }
+    const picker = root?.querySelector?.('[name="ring.subject.texture"]');
+    if (picker) {
+      try {
+        if (typeof picker._setValue === "function") {
+          picker._setValue(nextSubject);
+          picker._refresh?.();
+        } else {
+          picker.setAttribute("value", nextSubject);
+          if ("_value" in picker) picker._value = nextSubject;
+          const inner = picker.querySelector?.("input");
+          if (inner) inner.value = nextSubject;
+        }
+      } catch { /* noop */ }
+    }
+    const ringEnabled = Boolean(proto?._source?.ring?.enabled ?? proto?.ring?.enabled);
+    root?.querySelector?.(".texture-src-warning")?.toggleAttribute("hidden", !(ringEnabled && nextSubject));
+  }
+}
+
+// Keyed by Application instance (not app.element, which ApplicationV2#_tearDown
+// clears to null BEFORE firing closeTokenConfig / closePrototypeTokenConfig).
+const injectCleanups = new WeakMap(); // (app || root) -> { root, stop }
+
+function stopRetryInject(target) {
+  if (!target) return;
+  const entry = injectCleanups.get(target);
+  if (entry) entry.stop();
+}
 
 function retryInject(app, element) {
-  const done = () => (booted && featureOK) ? injectRingSelect(app, element) : enhanceSubjectVideoPicker(app, element);
-  if (done()) return;
-  let retryTimer = null;
-  requestAnimationFrame(() => {
-    if (app?.rendered === false) return;
-    if (done()) return;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      if (app?.rendered !== false) done();
-    }, 250);
-  });
+  const root = element instanceof HTMLElement ? element : app?.element;
+  const key = app ?? root;
+  const done = () => (booted && featureOK)
+    ? injectRingSelect(app, element)
+    : enhanceSubjectVideoPicker(app, element, configDocument);
+  if (done()) {
+    stopRetryInject(key);
+    return;
+  }
   try {
-    const root = element instanceof HTMLElement ? element : element?.[0] ?? app?.element;
-    // One observer per window element, however often it re-renders
-    if (!root?.querySelector || observedRoots.has(root)) return;
-    observedRoots.add(root);
+    // One observer + timer chain per window instance, however often it re-renders
+    if (!root?.querySelector || !key) return;
+    const prev = injectCleanups.get(key);
+    if (prev) {
+      if (prev.root === root) return;
+      prev.stop();
+    }
+    let rafId = null;
+    let retryTimer = null;
     let stopTimer = null;
     const stop = () => {
-      if (stopTimer !== null) { clearTimeout(stopTimer); stopTimer = null; }
+      if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
       if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
+      if (stopTimer !== null) { clearTimeout(stopTimer); stopTimer = null; }
       obs.disconnect();
-      observedRoots.delete(root);
+      if (injectCleanups.get(key)?.stop === stop) injectCleanups.delete(key);
     };
     const obs = new MutationObserver(() => {
-      const ok = (booted && featureOK) ? injectRingSelect(app, root) : enhanceSubjectVideoPicker(app, root);
+      const ok = (booted && featureOK)
+        ? injectRingSelect(app, root)
+        : enhanceSubjectVideoPicker(app, root, configDocument);
       if (ok) stop();
     });
+    injectCleanups.set(key, { root, stop });
     obs.observe(root, { childList: true, subtree: true });
     stopTimer = setTimeout(stop, 4000);
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      if (app?.rendered === false) { stop(); return; }
+      if (done()) { stop(); return; }
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (app?.rendered === false || done()) stop();
+      }, 250);
+    });
   } catch { /* noop */ }
 }
 

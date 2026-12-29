@@ -1,0 +1,406 @@
+/* ====== хром окна галереи колец ====== */
+
+.mrings-window {
+  border-radius: var(--mrings-radius-md);
+  overflow: hidden;
+}
+
+.mrings-window.application {
+  background: var(--mrings-bg-primary);
+}
+
+.mrings-window .window-header {
+  border: none;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  background: var(--mrings-bg-primary);
+}
+
+.mrings-window .window-header .window-title {
+  position: absolute;
+  left: 0;
+  right: 0;
+  text-align: center;
+  pointer-events: none;
+  background: transparent;
+  font-size: var(--mrings-font-size-xl);
+  color: var(--mrings-color-text-emphatic);
+  margin: 0;
+  padding: 0 3.75rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  z-index: 0;
+}
+
+.mrings-window .window-header .header-control,
+.mrings-window .window-header button {
+  position: relative;
+  z-index: 1;
+  color: var(--mrings-color-text-secondary);
+  --button-background-color: transparent;
+  --button-hover-background-color: var(--mrings-color-surface-hover);
+}
+
+.mrings-window .window-header .header-control:hover,
+.mrings-window .window-header button:hover {
+  color: var(--mrings-color-text-emphatic);
+  background: var(--mrings-color-surface-hover);
+}
+
+.mrings-window .window-header > i,
+.mrings-window .window-header .window-icon {
+  position: absolute;
+  left: var(--mrings-space-md);
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--mrings-color-text-secondary);
+}
+
+.mrings-window:not(.minimized):not(.minimizing):not(.maximizing) .window-content {
+  padding: 0;
+  background: var(--mrings-bg-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.mrings-window *:focus-visible {
+  outline: 2px solid var(--mrings-accent);
+  outline-offset: 1px;
+}
+
+/* ====== скроллбары ====== */
+
+.mrings-window ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.mrings-window ::-webkit-scrollbar-track {
+  background: var(--mrings-scrollbar-track);
+  border-radius: var(--mrings-radius-sm);
+}
+
+.mrings-window ::-webkit-scrollbar-thumb {
+  background: var(--mrings-scrollbar-thumb);
+  border-radius: var(--mrings-radius-sm);
+}
+
+.mrings-window ::-webkit-scrollbar-thumb:hover {
+  background: var(--mrings-scrollbar-thumb-hover);
+}
+
+.mrings-window ::-webkit-scrollbar-corner {
+  background: var(--mrings-scrollbar-track);
+}
+
+.mrings-window,
+.mrings-window * {
+  scrollbar-width: thin;
+  scrollbar-color: var(--mrings-scrollbar-thumb) var(--mrings-scrollbar-track);
+}
+
+/* ====== раскладка содержимого ====== */
+
+.mrings-gallery__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.mrings-gallery__toolbar {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--mrings-space-sm);
+  padding: var(--mrings-space-sm) var(--mrings-space-md);
+  border-top: 1px solid var(--mrings-color-border);
+  border-bottom: 1px solid var(--mrings-color-border);
+  background: var(--mrings-bg-primary);
+}
+
+.mrings-gallery__search-row {
+  display: flex;
+  align-items: center;
+  gap: var(--mrings-space-sm);
+  min-width: 0;
+}
+
+.mrings-gallery__search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+
+.mrings-gallery__search-icon {
+  position: absolute;
+  left: 0.55rem;
+  font-size: var(--mrings-font-size-sm);
+  color: var(--mrings-color-text-secondary);
+  pointer-events: none;
+  width: 14px;
+  text-align: center;
+}
+
+.mrings-gallery__search-input {
+  width: 100%;
+  height: 28px;
+  padding: 0 1.75rem 0 1.85rem;
+  background: var(--mrings-bg-tertiary);
+  border: 1px solid var(--mrings-color-border);
+  border-radius: var(--mrings-radius-sm);
+  color: var(--mrings-color-text-emphatic);
+  font-size: var(--mrings-font-size-sm);
+  line-height: var(--mrings-line-height);
+}
+
+.mrings-gallery__search-input:focus {
+  border-color: var(--mrings-accent);
+  outline: none;
+  box-shadow: none;
+}
+
+.mrings-gallery__search-input::placeholder {
+  color: var(--mrings-color-text-subtle);
+}
+
+.mrings-gallery__search-input::-webkit-search-cancel-button,
+.mrings-gallery__search-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
+.mrings-gallery__search-clear {
+  position: absolute;
+  right: 0.25rem;
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+  --button-size: 22px;
+  --button-background-color: transparent;
+  --button-hover-background-color: transparent;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--mrings-color-text-secondary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--mrings-radius-sm);
+  transition: color var(--mrings-transition-fast);
+}
+
+.mrings-gallery__search-clear:hover {
+  color: var(--mrings-color-text-emphatic);
+}
+
+.mrings-gallery__search-clear.is-hidden {
+  display: none;
+}
+
+.mrings-gallery__source-select {
+  width: auto;
+  height: 28px;
+  min-width: 0;
+  max-width: min(170px, 45%);
+  padding: 0 var(--mrings-space-sm);
+  background: var(--mrings-color-surface);
+  border: 1px solid var(--mrings-color-border);
+  border-radius: var(--mrings-radius-sm);
+  color: var(--mrings-color-text-emphatic);
+  font-size: var(--mrings-font-size-sm);
+  flex: 0 1 auto;
+}
+
+.mrings-gallery__source-select:focus {
+  border-color: var(--mrings-accent);
+  outline: none;
+  box-shadow: none;
+}
+
+.mrings-gallery__source-select option {
+  background: var(--mrings-bg-context-menu);
+  color: var(--mrings-color-text-emphatic);
+}
+
+/* ====== сетка карточек ====== */
+
+.mrings-gallery__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  padding: var(--mrings-space-md);
+  display: flex;
+  flex-direction: column;
+}
+
+.mrings-gallery__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(106px, 1fr));
+  gap: var(--mrings-space-sm);
+  align-content: start;
+  min-width: 0;
+}
+
+.mrings-gallery__grid.is-hidden {
+  display: none;
+}
+
+.mrings-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--mrings-space-xs);
+  padding: var(--mrings-space-sm) var(--mrings-space-xs) var(--mrings-space-xs);
+  background: var(--mrings-color-surface);
+  border: 1px solid var(--mrings-color-border-soft);
+  border-radius: var(--mrings-radius-md);
+  cursor: pointer;
+  min-width: 0;
+  user-select: none;
+  content-visibility: auto;
+  contain-intrinsic-size: 112px 128px;
+  transition: background var(--mrings-transition-fast), border-color var(--mrings-transition-fast);
+}
+
+.mrings-card:hover {
+  background: var(--mrings-color-surface-hover);
+  border-color: var(--mrings-color-border);
+}
+
+.mrings-card.selected {
+  background: var(--mrings-color-surface-active);
+  border-color: var(--mrings-accent);
+}
+
+.mrings-card.is-hidden {
+  display: none;
+}
+
+.mrings-card__thumb-wrap {
+  position: relative;
+  width: 88px;
+  height: 88px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.mrings-card__thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: 0;
+  transition: opacity var(--mrings-transition-fast), transform var(--mrings-transition-fast);
+}
+
+.mrings-card__thumb.is-ready {
+  opacity: 1;
+}
+
+.mrings-card:hover .mrings-card__thumb.is-ready {
+  transform: scale(1.04);
+}
+
+.mrings-card__skeleton {
+  position: absolute;
+  inset: 10px;
+  border-radius: 50%;
+  background: var(--mrings-skeleton-base);
+  animation: mringsPulse 1.2s ease-in-out infinite;
+}
+
+.mrings-card__thumb-wrap.is-loaded .mrings-card__skeleton {
+  display: none;
+}
+
+@keyframes mringsPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.9; }
+}
+
+.mrings-card__default-icon {
+  font-size: 1.8rem;
+  color: var(--mrings-color-text-secondary);
+}
+
+.mrings-card__name {
+  width: 100%;
+  text-align: center;
+  font-size: var(--mrings-font-size-sm);
+  line-height: var(--mrings-line-height);
+  color: var(--mrings-color-text-emphatic);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 var(--mrings-space-xs);
+  transition: color var(--mrings-transition-fast);
+}
+
+.mrings-card:hover .mrings-card__name {
+  color: var(--mrings-color-gold);
+}
+
+.mrings-card.selected .mrings-card__name {
+  font-weight: 600;
+}
+
+.mrings-card__flag {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--mrings-radius-sm);
+  background: var(--mrings-bg-primary);
+  color: var(--mrings-color-gold);
+  font-size: var(--mrings-font-size-xs);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+/* ====== пустое состояние ====== */
+
+.mrings-gallery__empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--mrings-space-md);
+  min-height: 180px;
+  padding: var(--mrings-space-xl);
+  color: var(--mrings-color-text-subtle);
+  text-align: center;
+}
+
+.mrings-gallery__empty.is-hidden {
+  display: none;
+}
+
+.mrings-gallery__empty i {
+  font-size: 2.8rem;
+}
+
+.mrings-gallery__empty span {
+  max-width: 24rem;
+  font-size: var(--mrings-font-size-sm);
+  line-height: var(--mrings-line-height);
+}
